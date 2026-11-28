@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdarg>
 #include <cstdint>
@@ -383,6 +384,29 @@ bool emit_bytes_to_callback(JNIEnv * env, jobject callback, jmethodID on_token_m
     return true;
 }
 
+bool emit_prefill_progress(
+    JNIEnv * env,
+    jobject callback,
+    jmethodID on_prefill_method,
+    int32_t processed,
+    int32_t total
+) {
+    if (on_prefill_method == nullptr) return true;
+    env->CallVoidMethod(
+        callback,
+        on_prefill_method,
+        static_cast<jint>(processed),
+        static_cast<jint>(total)
+    );
+    if (env->ExceptionCheck()) {
+        LOGE("Exceção Java lançada dentro de onPrefillProgress");
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        return false;
+    }
+    return true;
+}
+
 std::string jstring_to_std(JNIEnv * env, jstring jstr) {
     if (jstr == nullptr) return {};
     const char * utf = env->GetStringUTFChars(jstr, nullptr);
@@ -390,6 +414,234 @@ std::string jstring_to_std(JNIEnv * env, jstring jstr) {
     std::string out(utf);
     env->ReleaseStringUTFChars(jstr, utf);
     return out;
+}
+
+std::string to_lower_ascii(const std::string & input) {
+    std::string out = input;
+    for (char & ch : out) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
+bool is_ident_char(char ch) {
+    const unsigned char u = static_cast<unsigned char>(ch);
+    return std::isalnum(u) != 0 || ch == '_';
+}
+
+bool contains_word(const std::string & haystack, const std::string & word) {
+    if (word.empty()) return false;
+    size_t pos = 0;
+    while ((pos = haystack.find(word, pos)) != std::string::npos) {
+        const bool left_ok = (pos == 0) || !is_ident_char(haystack[pos - 1]);
+        const size_t end_pos = pos + word.size();
+        const bool right_ok = (end_pos >= haystack.size()) || !is_ident_char(haystack[end_pos]);
+        if (left_ok && right_ok) {
+            return true;
+        }
+        pos += word.size();
+    }
+    return false;
+}
+
+std::string collect_combined_template_locked() {
+    if (g_model == nullptr) return {};
+    std::string combined;
+    const char * main_tmpl = llama_model_chat_template(g_model, nullptr);
+    if (main_tmpl != nullptr) {
+        combined += main_tmpl;
+    }
+
+    const int32_t meta_count = llama_model_meta_count(g_model);
+    std::vector<char> key_buf(256);
+    std::vector<char> val_buf(4096);
+    for (int32_t i = 0; i < meta_count; ++i) {
+        const int32_t klen = llama_model_meta_key_by_index(g_model, i, key_buf.data(), key_buf.size());
+        if (klen <= 0) continue;
+        std::string key(key_buf.data(), static_cast<size_t>(std::min<int32_t>(klen, static_cast<int32_t>(key_buf.size()) - 1)));
+        if (key.find("tokenizer.chat_template") == 0) {
+            int32_t vlen = llama_model_meta_val_str_by_index(g_model, i, val_buf.data(), val_buf.size());
+            if (vlen >= static_cast<int32_t>(val_buf.size())) {
+                val_buf.resize(static_cast<size_t>(vlen) + 1);
+                vlen = llama_model_meta_val_str_by_index(g_model, i, val_buf.data(), val_buf.size());
+            }
+            if (vlen > 0) {
+                combined.push_back('\n');
+                combined.append(val_buf.data(), static_cast<size_t>(vlen));
+            }
+        }
+    }
+    return combined;
+}
+
+std::vector<std::string> detect_thinking_modes_locked() {
+    if (g_model == nullptr) return {};
+
+    const std::string tmpl_raw = collect_combined_template_locked();
+    const std::string tmpl_lower = to_lower_ascii(tmpl_raw);
+
+    // 1. Verifica se o template define níveis explícitos de raciocínio (ex.: reasoning_effort: low/medium/high/xhigh)
+    const bool has_effort_var =
+        (tmpl_lower.find("reasoning_effort") != std::string::npos) ||
+        (tmpl_lower.find("reasoning_level") != std::string::npos) ||
+        (tmpl_lower.find("thinking_effort") != std::string::npos) ||
+        (tmpl_lower.find("reasoning:") != std::string::npos);
+
+    if (has_effort_var) {
+        static const char * kCandidateLevels[] = {"minimal", "low", "medium", "high", "xhigh"};
+        std::vector<std::string> levels;
+        for (const char * lvl : kCandidateLevels) {
+            if (contains_word(tmpl_lower, lvl)) {
+                levels.emplace_back(lvl);
+            }
+        }
+        if (levels.size() >= 2) {
+            std::vector<std::string> result;
+            result.emplace_back("off");
+            result.insert(result.end(), levels.begin(), levels.end());
+            return result;
+        }
+    }
+
+    // 2. Verifica suporte binário a thinking pelo template do GGUF (enable_thinking / <think> / <|think|> / <thought>)
+    bool supports_binary =
+        (tmpl_lower.find("enable_thinking") != std::string::npos) ||
+        (tmpl_lower.find("<think>") != std::string::npos) ||
+        (tmpl_lower.find("</think>") != std::string::npos) ||
+        (tmpl_lower.find("<|think|>") != std::string::npos) ||
+        (tmpl_lower.find("<thought>") != std::string::npos);
+
+    if (!supports_binary) {
+        const char * default_tmpl = llama_model_chat_template(g_model, nullptr);
+        llama_chat_message probe_msg{"user", "hi"};
+        std::vector<char> probe_buf(1024);
+        int32_t probe_len = invoke_chat_template(
+            llama_chat_apply_template,
+            g_model,
+            default_tmpl,
+            &probe_msg,
+            1,
+            true,
+            probe_buf.data(),
+            static_cast<int32_t>(probe_buf.size())
+        );
+        if (probe_len > static_cast<int32_t>(probe_buf.size())) {
+            probe_buf.resize(static_cast<size_t>(probe_len) + 1);
+            probe_len = invoke_chat_template(
+                llama_chat_apply_template,
+                g_model,
+                default_tmpl,
+                &probe_msg,
+                1,
+                true,
+                probe_buf.data(),
+                static_cast<int32_t>(probe_buf.size())
+            );
+        }
+        if (probe_len > 0) {
+            std::string rendered_probe(probe_buf.data(), static_cast<size_t>(std::min<int32_t>(probe_len, static_cast<int32_t>(probe_buf.size()))));
+            std::string rendered_lower = to_lower_ascii(rendered_probe);
+            if (rendered_lower.find("<think>") != std::string::npos ||
+                rendered_lower.find("<|think|>") != std::string::npos ||
+                rendered_lower.find("<thought>") != std::string::npos) {
+                supports_binary = true;
+            }
+        }
+    }
+
+    if (supports_binary) {
+        return {"off", "on"};
+    }
+    return {};
+}
+
+void apply_thinking_mode_to_prompt(
+    std::string & prompt_text,
+    const std::string & tmpl_lower,
+    const std::string & raw_mode
+) {
+    if (raw_mode.empty()) return;
+    const std::string mode = to_lower_ascii(raw_mode);
+
+    const bool tmpl_has_think_tags =
+        (tmpl_lower.find("<think>") != std::string::npos) &&
+        (tmpl_lower.find("</think>") != std::string::npos);
+    const bool tmpl_has_reasoning_line =
+        (tmpl_lower.find("reasoning:") != std::string::npos) ||
+        (tmpl_lower.find("reasoning_effort") != std::string::npos);
+
+    // Atualiza linha "Reasoning: <nivel>" caso presente no prompt renderizado
+    if (tmpl_has_reasoning_line) {
+        const std::string prompt_lower = to_lower_ascii(prompt_text);
+        const size_t r_pos = prompt_lower.find("reasoning:");
+        if (r_pos != std::string::npos) {
+            size_t val_start = r_pos + 10;
+            while (val_start < prompt_text.size() && (prompt_text[val_start] == ' ' || prompt_text[val_start] == '\t')) {
+                ++val_start;
+            }
+            size_t val_end = val_start;
+            while (val_end < prompt_text.size() && prompt_text[val_end] != '\n' && prompt_text[val_end] != '\r' && !std::isspace(static_cast<unsigned char>(prompt_text[val_end]))) {
+                ++val_end;
+            }
+            if (mode == "off") {
+                if (contains_word(tmpl_lower, "none")) {
+                    prompt_text.replace(val_start, val_end - val_start, "none");
+                } else {
+                    size_t line_start = prompt_text.rfind('\n', r_pos);
+                    size_t line_end = prompt_text.find('\n', val_end);
+                    if (line_start != std::string::npos && line_end != std::string::npos) {
+                        prompt_text.erase(line_start, line_end - line_start);
+                    }
+                }
+            } else if (mode != "on") {
+                prompt_text.replace(val_start, val_end - val_start, mode);
+            }
+        } else if (mode != "off" && mode != "on") {
+            const size_t sys_end = prompt_text.find("<|im_end|>");
+            if (sys_end != std::string::npos) {
+                prompt_text.insert(sys_end, "\nReasoning: " + mode);
+            }
+        }
+    }
+
+    const size_t last_ass = prompt_text.rfind("assistant");
+    if (last_ass == std::string::npos) return;
+
+    const size_t open_pos = prompt_text.find("<think>", last_ass);
+    const size_t close_pos = prompt_text.find("</think>", last_ass);
+
+    if (mode == "off") {
+        if (open_pos != std::string::npos && close_pos == std::string::npos) {
+            // Prompt abriu <think> -> fecha com bloco vazio para pular direto para a resposta
+            if (!prompt_text.empty() && prompt_text.back() != '\n') {
+                prompt_text += "\n";
+            }
+            prompt_text += "\n</think>\n\n";
+        } else if (open_pos == std::string::npos && close_pos == std::string::npos && tmpl_has_think_tags) {
+            if (!prompt_text.empty() && prompt_text.back() != '\n') {
+                prompt_text += "\n";
+            }
+            prompt_text += "<think>\n\n</think>\n\n";
+        }
+    } else {
+        // "on" ou nível explícito (low/medium/high/xhigh)
+        if (open_pos != std::string::npos && close_pos != std::string::npos && close_pos > open_pos) {
+            const std::string between = prompt_text.substr(open_pos + 7, close_pos - (open_pos + 7));
+            const bool only_ws = std::all_of(between.begin(), between.end(), [](unsigned char c) {
+                return std::isspace(c) != 0;
+            });
+            if (only_ws) {
+                // Template fechou um bloco <think></think> vazio por padrão -> reabre para permitir thinking
+                prompt_text.erase(open_pos);
+                prompt_text += "<think>\n";
+            }
+        } else if (open_pos == std::string::npos && (tmpl_has_think_tags || tmpl_lower.find("enable_thinking") != std::string::npos)) {
+            if (!prompt_text.empty() && prompt_text.back() != '\n') {
+                prompt_text += "\n";
+            }
+            prompt_text += "<think>\n";
+        }
+    }
 }
 
 } // namespace
@@ -435,6 +687,31 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeDrainLogs(
             env->DeleteLocalRef(jline);
         }
         ++idx;
+    }
+    env->DeleteLocalRef(str_cls);
+    return result;
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_com_example_engine_LlamaCppNativeBridge_nativeGetThinkingModes(
+    JNIEnv * env,
+    jobject /* thiz */
+) {
+    std::lock_guard<std::mutex> lock(g_engine_mutex);
+    const std::vector<std::string> modes = detect_thinking_modes_locked();
+
+    jclass str_cls = env->FindClass("java/lang/String");
+    jobjectArray result = env->NewObjectArray(static_cast<jsize>(modes.size()), str_cls, nullptr);
+    if (result == nullptr) {
+        env->DeleteLocalRef(str_cls);
+        return nullptr;
+    }
+    for (size_t i = 0; i < modes.size(); ++i) {
+        jstring jmode = env->NewStringUTF(modes[i].c_str());
+        if (jmode != nullptr) {
+            env->SetObjectArrayElement(result, static_cast<jsize>(i), jmode);
+            env->DeleteLocalRef(jmode);
+        }
     }
     env->DeleteLocalRef(str_cls);
     return result;
@@ -581,6 +858,7 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
     jint top_k,
     jfloat repeat_penalty,
     jint max_tokens,
+    jstring jthinking_mode,
     jobject callback
 ) {
     std::lock_guard<std::mutex> lock(g_engine_mutex);
@@ -598,6 +876,7 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
 
     jclass cb_cls = env->GetObjectClass(callback);
     jmethodID on_token_method = env->GetMethodID(cb_cls, "onTokenBytes", "([B)V");
+    jmethodID on_prefill_method = env->GetMethodID(cb_cls, "onPrefillProgress", "(II)V");
     env->DeleteLocalRef(cb_cls);
     if (on_token_method == nullptr) {
         LOGE("Método onTokenBytes([B)V não encontrado no callback");
@@ -669,6 +948,10 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
         }
         prompt_text += "<|im_start|>assistant\n";
     }
+
+    const std::string thinking_mode = jstring_to_std(env, jthinking_mode);
+    const std::string tmpl_lower = to_lower_ascii(collect_combined_template_locked());
+    apply_thinking_mode_to_prompt(prompt_text, tmpl_lower, thinking_mode);
 
     const size_t last_ass_pos = prompt_text.rfind("assistant");
     const bool prompt_opens_think = (last_ass_pos != std::string::npos) &&
@@ -747,9 +1030,13 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
          tokens_to_eval,
          n_ctx);
 
-    // Prefill em chunks de até 64 tokens para logs granulares e cancelamento responsivo no mobile
+    // Prefill em chunks de até 32 tokens para logs granulares, progresso em tempo real e cancelamento responsivo
     const auto prefill_t0 = std::chrono::steady_clock::now();
-    const int32_t chunk_size = 64;
+    const int32_t chunk_size = 32;
+    int32_t prefill_processed = 0;
+    if (tokens_to_eval > 0) {
+        emit_prefill_progress(env, callback, on_prefill_method, 0, tokens_to_eval);
+    }
     for (int32_t offset = static_cast<int32_t>(n_match); offset < n_prompt_tokens; offset += chunk_size) {
         if (g_cancel_requested.load()) {
             LOGI("Prefill cancelado em offset=%d/%d", offset, n_prompt_tokens);
@@ -776,6 +1063,8 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
             prompt_tokens.begin() + offset,
             prompt_tokens.begin() + offset + count
         );
+        prefill_processed += count;
+        emit_prefill_progress(env, callback, on_prefill_method, prefill_processed, tokens_to_eval);
     }
     const auto prefill_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - prefill_t0

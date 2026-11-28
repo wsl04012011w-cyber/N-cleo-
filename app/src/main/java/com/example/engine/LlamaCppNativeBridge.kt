@@ -21,12 +21,15 @@ object LlamaCppNativeBridge {
     }
 
     interface TokenCallback {
+        fun onPrefillProgress(processedTokens: Int, totalTokens: Int)
         fun onTokenBytes(bytes: ByteArray)
     }
 
     external fun nativeSystemInfo(): String
 
     external fun nativeDrainLogs(): Array<String>
+
+    external fun nativeGetThinkingModes(): Array<String>
 
     external fun nativeLoadModel(
         modelPath: String,
@@ -45,6 +48,7 @@ object LlamaCppNativeBridge {
         topK: Int,
         repeatPenalty: Float,
         maxTokens: Int,
+        thinkingMode: String,
         callback: TokenCallback
     ): Int
 

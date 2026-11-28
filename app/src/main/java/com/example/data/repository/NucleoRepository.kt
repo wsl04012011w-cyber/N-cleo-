@@ -19,6 +19,7 @@ import com.example.engine.GenerationChunk
 import com.example.engine.GenerationParameters
 import com.example.engine.InferenceEngine
 import com.example.engine.InferenceRequest
+import com.example.engine.ThinkingCapability
 import com.example.ui.theme.AppThemeMode
 import com.example.util.NucleoLogger
 import kotlinx.coroutines.flow.Flow
@@ -50,6 +51,7 @@ class NucleoRepository(
 
     val engineStatus: StateFlow<EngineState> = inferenceEngine.status
     val engineCapabilities: EngineCapabilities = inferenceEngine.capabilities
+    val thinkingCapability: StateFlow<ThinkingCapability> = inferenceEngine.thinkingCapability
     val downloadStates: StateFlow<Map<String, ModelDownloadState>> = modelDownloadManager.downloadStates
 
     suspend fun ensureSeeded() = seedMutex.withLock {
@@ -109,7 +111,10 @@ class NucleoRepository(
     suspend fun preloadModelSlot(slotId: String): Boolean {
         val slot = modelSlotDao.getById(slotId)
             ?.takeIf { it.isInstalled && !it.localFilePath.isNullOrBlank() }
-            ?: return false
+        if (slot == null) {
+            inferenceEngine.clearThinkingCapability()
+            return false
+        }
         return inferenceEngine.preloadModel(slot)
     }
 
@@ -418,7 +423,8 @@ class NucleoRepository(
         conversation: ConversationEntity,
         userPrompt: String,
         attachments: List<ChatAttachment>,
-        modelSlot: ModelSlotEntity
+        modelSlot: ModelSlotEntity,
+        thinkingMode: String = "on"
     ): Flow<GenerationChunk> {
         val history = messageDao.getMessagesForConversationOnce(conversation.id)
         val request = InferenceRequest(
@@ -435,7 +441,8 @@ class NucleoRepository(
                 topK = conversation.topK,
                 repeatPenalty = conversation.repeatPenalty,
                 maxTokens = conversation.maxTokens
-            )
+            ),
+            thinkingMode = thinkingMode
         )
         return inferenceEngine.generateStream(request)
     }

@@ -36,6 +36,9 @@ class LlamaCppInferenceEngine(
     private val _status = MutableStateFlow(EngineState.READY)
     override val status: StateFlow<EngineState> = _status.asStateFlow()
 
+    private val _thinkingCapability = MutableStateFlow(ThinkingCapability())
+    override val thinkingCapability: StateFlow<ThinkingCapability> = _thinkingCapability.asStateFlow()
+
     override val capabilities = EngineCapabilities(
         engineName = "llama.cpp (arm64 + KleidiAI)",
         engineVersion = "JNI Native",
@@ -45,17 +48,45 @@ class LlamaCppInferenceEngine(
         isStructuralMode = false
     )
 
+    override fun clearThinkingCapability() {
+        _thinkingCapability.value = ThinkingCapability()
+    }
+
+    private fun refreshThinkingCapabilityFromNative() {
+        val modes = runCatching { LlamaCppNativeBridge.nativeGetThinkingModes().toList() }
+            .getOrDefault(emptyList())
+            .filter { it.isNotBlank() }
+        val defaultMode = when {
+            modes.isEmpty() -> "off"
+            "on" in modes -> "on"
+            "medium" in modes -> "medium"
+            else -> modes.last()
+        }
+        _thinkingCapability.value = ThinkingCapability(
+            supportedModes = modes,
+            defaultMode = defaultMode
+        )
+        NucleoLogger.i(
+            "Inference",
+            "Capacidade de thinking pelo template GGUF: suportado=${modes.isNotEmpty()}, modos=$modes, padrao=$defaultMode"
+        )
+    }
+
     override suspend fun preloadModel(modelSlot: ModelSlotEntity): Boolean {
         val modelPath = modelSlot.localFilePath
         val modelFile = if (!modelPath.isNullOrBlank()) File(modelPath) else null
         if (modelFile == null || !modelFile.exists() || modelFile.length() <= 0L) {
             NucleoLogger.w("Inference", "Pré-carregamento ignorado: arquivo GGUF ausente (${modelSlot.displayName})")
+            clearThinkingCapability()
             return false
         }
 
         val ctxSize = computeSafeContextSize(modelSlot, modelFile)
         if (lastLoadedPath == modelFile.absolutePath && lastLoadedCtx == ctxSize && _status.value == EngineState.READY) {
             NucleoLogger.i("Inference", "Modelo já pré-carregado em memória: ${modelFile.name} (ctx=$ctxSize)")
+            if (!_thinkingCapability.value.isSupported) {
+                refreshThinkingCapabilityFromNative()
+            }
             return true
         }
 
@@ -77,6 +108,7 @@ class LlamaCppInferenceEngine(
                         if (loaded) {
                             lastLoadedPath = modelFile.absolutePath
                             lastLoadedCtx = ctxSize
+                            refreshThinkingCapabilityFromNative()
                             if (_status.value == EngineState.INITIALIZING) {
                                 _status.value = EngineState.READY
                             }
@@ -84,6 +116,7 @@ class LlamaCppInferenceEngine(
                         } else {
                             lastLoadedPath = null
                             lastLoadedCtx = 0
+                            clearThinkingCapability()
                             if (_status.value == EngineState.INITIALIZING) {
                                 _status.value = EngineState.ERROR
                             }
@@ -192,6 +225,7 @@ class LlamaCppInferenceEngine(
                 if (!loaded) {
                     lastLoadedPath = null
                     lastLoadedCtx = 0
+                    clearThinkingCapability()
                     NucleoLogger.e("Inference", "nativeLoadModel retornou false para ${modelFile.absolutePath}")
                     _status.value = EngineState.ERROR
                     trySend(
@@ -209,16 +243,18 @@ class LlamaCppInferenceEngine(
 
                 lastLoadedPath = modelFile.absolutePath
                 lastLoadedCtx = ctxSize
+                refreshThinkingCapabilityFromNative()
 
                 _status.value = EngineState.GENERATING
                 val (roles, contents) = buildChatArrays(request)
                 NucleoLogger.i(
                     "Inference",
-                    "Disparando nativeGenerateStream: msgs=${roles.size}, temp=${request.parameters.temperature}, topP=${request.parameters.topP}, topK=${request.parameters.topK}, maxTokens=${request.parameters.maxTokens}"
+                    "Disparando nativeGenerateStream: msgs=${roles.size}, temp=${request.parameters.temperature}, topP=${request.parameters.topP}, topK=${request.parameters.topK}, maxTokens=${request.parameters.maxTokens}, thinking=${request.thinkingMode}"
                 )
 
                 val firstTokenReceived = AtomicBoolean(false)
                 val watchdogTriggered = AtomicBoolean(false)
+                var generationStartMs = 0L
                 val watchdogJob = launch(Dispatchers.IO) {
                     delay(60_000L)
                     if (!firstTokenReceived.get() && isActive) {
@@ -233,8 +269,24 @@ class LlamaCppInferenceEngine(
                 }
 
                 val callback = object : LlamaCppNativeBridge.TokenCallback {
+                    override fun onPrefillProgress(processedTokens: Int, totalTokens: Int) {
+                        trySend(
+                            GenerationChunk(
+                                deltaText = "",
+                                isFinished = false,
+                                tokensGenerated = 0,
+                                elapsedMs = System.currentTimeMillis() - startedAt,
+                                isPrefill = true,
+                                prefillProcessedTokens = processedTokens,
+                                prefillTotalTokens = totalTokens
+                            )
+                        )
+                    }
+
                     override fun onTokenBytes(bytes: ByteArray) {
+                        val nowMs = System.currentTimeMillis()
                         if (firstTokenReceived.compareAndSet(false, true)) {
+                            generationStartMs = nowMs
                             watchdogJob.cancel()
                         }
                         val piece = String(bytes, StandardCharsets.UTF_8)
@@ -243,15 +295,20 @@ class LlamaCppInferenceEngine(
                         if (tokenCount == 1) {
                             NucleoLogger.i(
                                 "Inference",
-                                "Primeiro chunk recebido em ${System.currentTimeMillis() - startedAt} ms (${piece.length} chars)"
+                                "Primeiro chunk recebido em ${nowMs - startedAt} ms (${piece.length} chars)"
                             )
+                        }
+                        val decodeElapsed = if (generationStartMs > 0L) {
+                            (nowMs - generationStartMs).coerceAtLeast(1L)
+                        } else {
+                            (nowMs - startedAt).coerceAtLeast(1L)
                         }
                         trySend(
                             GenerationChunk(
                                 deltaText = piece,
                                 isFinished = false,
                                 tokensGenerated = tokenCount,
-                                elapsedMs = System.currentTimeMillis() - startedAt
+                                elapsedMs = decodeElapsed
                             )
                         )
                     }
@@ -266,6 +323,7 @@ class LlamaCppInferenceEngine(
                         topK = request.parameters.topK,
                         repeatPenalty = request.parameters.repeatPenalty,
                         maxTokens = request.parameters.maxTokens,
+                        thinkingMode = request.thinkingMode,
                         callback = callback
                     )
                 } finally {
@@ -273,10 +331,15 @@ class LlamaCppInferenceEngine(
                 }
                 LlamaCppNativeBridge.drainLogsToLogger()
 
-                val elapsed = System.currentTimeMillis() - startedAt
+                val nowEnd = System.currentTimeMillis()
+                val elapsed = if (generationStartMs > 0L) {
+                    (nowEnd - generationStartMs).coerceAtLeast(1L)
+                } else {
+                    (nowEnd - startedAt).coerceAtLeast(1L)
+                }
                 NucleoLogger.i(
                     "Inference",
-                    "nativeGenerateStream retornou result=$result, callbacks=$tokenCount, chars=$emittedChars, elapsed=${elapsed}ms, watchdog=${watchdogTriggered.get()}"
+                    "nativeGenerateStream retornou result=$result, callbacks=$tokenCount, chars=$emittedChars, decodeElapsed=${elapsed}ms, totalElapsed=${nowEnd - startedAt}ms, watchdog=${watchdogTriggered.get()}"
                 )
 
                 if (watchdogTriggered.get()) {

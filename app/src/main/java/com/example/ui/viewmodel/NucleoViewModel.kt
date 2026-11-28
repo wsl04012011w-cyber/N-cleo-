@@ -15,6 +15,8 @@ import com.example.engine.ChatAttachment
 import com.example.engine.EngineCapabilities
 import com.example.engine.EngineState
 import com.example.engine.GenerationParameters
+import com.example.engine.PromptProcessingProgress
+import com.example.engine.ThinkingCapability
 import com.example.ui.theme.AppThemeMode
 import com.example.util.NucleoLogger
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -86,7 +88,14 @@ class NucleoViewModel(
 
     val engineStatus: StateFlow<EngineState> = repository.engineStatus
     val engineCapabilities: EngineCapabilities = repository.engineCapabilities
+    val thinkingCapability: StateFlow<ThinkingCapability> = repository.thinkingCapability
     val downloadStates: StateFlow<Map<String, ModelDownloadState>> = repository.downloadStates
+
+    private val _selectedThinkingMode = MutableStateFlow("off")
+    val selectedThinkingMode: StateFlow<String> = _selectedThinkingMode.asStateFlow()
+
+    private val _promptProgress = MutableStateFlow<PromptProcessingProgress?>(null)
+    val promptProgress: StateFlow<PromptProcessingProgress?> = _promptProgress.asStateFlow()
 
     val preferences: StateFlow<UserPreferences> = repository.preferencesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserPreferences())
@@ -170,6 +179,15 @@ class NucleoViewModel(
 
     init {
         viewModelScope.launch {
+            thinkingCapability.collect { cap ->
+                if (!cap.isSupported) {
+                    _selectedThinkingMode.value = "off"
+                } else if (_selectedThinkingMode.value !in cap.supportedModes) {
+                    _selectedThinkingMode.value = cap.defaultMode
+                }
+            }
+        }
+        viewModelScope.launch {
             repository.ensureSeeded()
             val defaultAssistant = repository.getDefaultAssistant()
             val prefsMax = preferences.value.defaultMaxTokens
@@ -185,7 +203,28 @@ class NucleoViewModel(
                     maxTokens = prefsMax
                 )
             )
+            repository.getActiveModelSlot()?.let { activeSlot ->
+                preloadJob = launch {
+                    repository.preloadModelSlot(activeSlot.id)
+                }
+            }
         }
+    }
+
+    fun setThinkingMode(mode: String) {
+        val cap = thinkingCapability.value
+        if (!cap.isSupported) return
+        if (mode in cap.supportedModes) {
+            _selectedThinkingMode.value = mode
+        }
+    }
+
+    fun cycleThinkingMode() {
+        val modes = thinkingCapability.value.supportedModes
+        if (modes.isEmpty()) return
+        val idx = modes.indexOf(_selectedThinkingMode.value)
+        val nextIdx = if (idx < 0) 0 else (idx + 1) % modes.size
+        _selectedThinkingMode.value = modes[nextIdx]
     }
 
     fun updateDraftInput(text: String) {
@@ -344,6 +383,7 @@ class NucleoViewModel(
             }
 
             _isGenerating.value = true
+            _promptProgress.value = null
             var assistantMessageId: String? = null
             val accumulated = StringBuilder()
             var lastTokens = 0
@@ -384,9 +424,36 @@ class NucleoViewModel(
                 )
                 assistantMessageId = pending.id
 
+                val cap = thinkingCapability.value
+                val effectiveThinkingMode = if (cap.isSupported && _selectedThinkingMode.value in cap.supportedModes) {
+                    _selectedThinkingMode.value
+                } else if (cap.isSupported) {
+                    cap.defaultMode
+                } else {
+                    "off"
+                }
+
                 var lastDbFlushMs = 0L
                 var lastFlushedLen = 0
-                repository.streamInference(conversation, effectivePrompt, attachmentsToSend, modelSlot).collect { chunk ->
+                var lastFlushedTokens = 0
+                repository.streamInference(
+                    conversation = conversation,
+                    userPrompt = effectivePrompt,
+                    attachments = attachmentsToSend,
+                    modelSlot = modelSlot,
+                    thinkingMode = effectiveThinkingMode
+                ).collect { chunk ->
+                    if (chunk.isPrefill) {
+                        _promptProgress.value = PromptProcessingProgress(
+                            processedTokens = chunk.prefillProcessedTokens,
+                            totalTokens = chunk.prefillTotalTokens
+                        )
+                        return@collect
+                    }
+
+                    if (_promptProgress.value != null) {
+                        _promptProgress.value = null
+                    }
                     if (chunk.deltaText.isNotEmpty()) {
                         accumulated.append(chunk.deltaText)
                     }
@@ -396,11 +463,12 @@ class NucleoViewModel(
                     val now = System.currentTimeMillis()
                     val shouldFlush = chunk.isFinished ||
                         (lastFlushedLen == 0 && accumulated.isNotEmpty()) ||
-                        (now - lastDbFlushMs >= 90L && accumulated.length != lastFlushedLen)
+                        (now - lastDbFlushMs >= 90L && (accumulated.length != lastFlushedLen || lastTokens != lastFlushedTokens))
 
                     if (shouldFlush) {
                         lastDbFlushMs = now
                         lastFlushedLen = accumulated.length
+                        lastFlushedTokens = lastTokens
                         repository.updateStreamingAssistantMessage(
                             messageId = pending.id,
                             content = accumulated.toString(),
@@ -416,6 +484,7 @@ class NucleoViewModel(
                     accumulated.append("[Erro ao gerar resposta: ${t.message ?: "falha inesperada"}]")
                 }
             } finally {
+                _promptProgress.value = null
                 val id = assistantMessageId
                 if (id != null && accumulated.isNotEmpty()) {
                     repository.updateStreamingAssistantMessage(

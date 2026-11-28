@@ -31,12 +31,15 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ExpandLess
@@ -50,12 +53,14 @@ import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.Lightbulb
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -63,6 +68,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -93,6 +99,8 @@ import com.example.data.local.MessageEntity
 import com.example.data.local.MessageRole
 import com.example.engine.ChatAttachment
 import com.example.engine.EngineState
+import com.example.engine.PromptProcessingProgress
+import com.example.engine.ThinkingCapability
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import java.util.Locale
 
@@ -472,7 +480,8 @@ fun AtomicMessageItem(
     isCurrentlyStreaming: Boolean,
     showTelemetry: Boolean,
     onCopyContent: (String) -> Unit,
-    engineStatus: EngineState = EngineState.GENERATING
+    engineStatus: EngineState = EngineState.GENERATING,
+    promptProgress: PromptProcessingProgress? = null
 ) {
     val isUser = message.role == MessageRole.USER
     val infiniteTransition = rememberInfiniteTransition(label = "stream_cursor")
@@ -540,13 +549,28 @@ fun AtomicMessageItem(
             }
         }
     } else {
-        var expandedDetails by remember { mutableStateOf(true) }
         val split = remember(message.content, isCurrentlyStreaming) {
             splitAssistantContent(message.content, isCurrentlyStreaming)
         }
+        val isThinkingComplete = split.isThinking && (!split.isThinkingInProgress || !isCurrentlyStreaming)
+        var expandedDetails by remember(message.id) {
+            mutableStateOf(!isThinkingComplete)
+        }
+        var autoCollapsed by remember(message.id) {
+            mutableStateOf(isThinkingComplete)
+        }
+        LaunchedEffect(isCurrentlyStreaming, split.isThinkingInProgress, split.isThinking) {
+            val activeNow = isCurrentlyStreaming && split.isThinkingInProgress
+            if (split.isThinking && !activeNow && !autoCollapsed) {
+                expandedDetails = false
+                autoCollapsed = true
+            }
+        }
+
         val showCursorInThinking = isCurrentlyStreaming &&
             split.mainBody.isBlank() &&
-            split.collapsibleBody.isNotBlank()
+            split.collapsibleBody.isNotBlank() &&
+            split.isThinkingInProgress
 
         Column(
             modifier = Modifier
@@ -556,14 +580,19 @@ fun AtomicMessageItem(
             if (split.headerTitle.isNotBlank()) {
                 Row(
                     modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
                         .clickable { expandedDetails = !expandedDetails }
-                        .padding(vertical = 4.dp),
+                        .padding(vertical = 4.dp, horizontal = 2.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Lightbulb,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        tint = if (split.isThinkingInProgress && isCurrentlyStreaming) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
@@ -582,29 +611,40 @@ fun AtomicMessageItem(
                 }
 
                 AnimatedVisibility(visible = expandedDetails && split.collapsibleBody.isNotBlank()) {
-                    Row(
+                    val thinkingScrollState = rememberScrollState()
+                    LaunchedEffect(split.collapsibleBody.length, isCurrentlyStreaming, split.isThinkingInProgress) {
+                        if (isCurrentlyStreaming && split.isThinkingInProgress && expandedDetails) {
+                            thinkingScrollState.scrollTo(thinkingScrollState.maxValue)
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 6.dp, top = 6.dp, bottom = 10.dp)
+                            .padding(top = 6.dp, bottom = 10.dp)
                     ) {
                         Box(
                             modifier = Modifier
-                                .width(2.dp)
-                                .heightIn(min = 32.dp)
-                                .background(MaterialTheme.colorScheme.outline)
-                        )
-                        Spacer(modifier = Modifier.width(12.dp))
-                        val thinkingText = buildString {
-                            append(split.collapsibleBody)
-                            if (showCursorInThinking) {
-                                append(if (cursorAlpha > 0.5f) " ▌" else " ")
+                                .fillMaxWidth()
+                                .heightIn(max = 180.dp)
+                                .verticalScroll(thinkingScrollState)
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            val thinkingText = buildString {
+                                append(split.collapsibleBody)
+                                if (showCursorInThinking) {
+                                    append(if (cursorAlpha > 0.5f) " ▌" else " ")
+                                }
                             }
+                            Text(
+                                text = thinkingText,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
-                        Text(
-                            text = thinkingText,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
                     }
                 }
             }
@@ -615,6 +655,38 @@ fun AtomicMessageItem(
                         text = "Carregando modelo...",
                         style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium)
                     )
+                } else if (promptProgress != null) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val progressLabel = if (promptProgress.totalTokens > 0) {
+                            "Processando prompt • ${promptProgress.percent}% (${promptProgress.processedTokens}/${promptProgress.totalTokens} tok)"
+                        } else {
+                            "Processando prompt..."
+                        }
+                        Text(
+                            text = progressLabel,
+                            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = JetBrainsMonoFontFamily),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (promptProgress.totalTokens > 0) {
+                            LinearProgressIndicator(
+                                progress = {
+                                    (promptProgress.processedTokens.toFloat() / promptProgress.totalTokens.toFloat())
+                                        .coerceIn(0f, 1f)
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth(0.75f)
+                                    .height(3.dp)
+                                    .clip(RoundedCornerShape(2.dp)),
+                                color = MaterialTheme.colorScheme.primary,
+                                trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                            )
+                        }
+                    }
                 } else {
                     Text(
                         text = "Gerando resposta...",
@@ -622,23 +694,41 @@ fun AtomicMessageItem(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-            } else {
-                val displayText = buildString {
-                    append(split.mainBody)
-                    if (isCurrentlyStreaming && split.mainBody.isNotBlank()) {
-                        append(if (cursorAlpha > 0.5f) " ▌" else " ")
+            } else if (split.mainBody.isNotBlank()) {
+                MarkdownFormattedText(
+                    markdown = split.mainBody,
+                    appendCursor = if (isCurrentlyStreaming) {
+                        if (cursorAlpha > 0.5f) " ▌" else " "
+                    } else {
+                        ""
+                    },
+                    baseStyle = MaterialTheme.typography.bodyLarge,
+                    textColor = MaterialTheme.colorScheme.onBackground
+                )
+            }
+
+            val telemetryText = remember(message.tokenCountEstimate, message.durationMs, showTelemetry) {
+                if (!showTelemetry || message.tokenCountEstimate <= 0) {
+                    null
+                } else {
+                    val sec = message.durationMs / 1000.0
+                    val tokSec = if (sec > 0.1) message.tokenCountEstimate / sec else 0.0
+                    if (tokSec > 0.0) {
+                        String.format(Locale.US, "%d tok • %.1f tok/s", message.tokenCountEstimate, tokSec)
+                    } else {
+                        "${message.tokenCountEstimate} tok"
                     }
-                }
-                if (displayText.isNotBlank()) {
-                    Text(
-                        text = displayText,
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
                 }
             }
 
-            if (!isCurrentlyStreaming && message.content.isNotBlank()) {
+            if (isCurrentlyStreaming && message.content.isNotBlank() && telemetryText != null) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = telemetryText,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else if (!isCurrentlyStreaming && message.content.isNotBlank()) {
                 Spacer(modifier = Modifier.height(6.dp))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -655,16 +745,9 @@ fun AtomicMessageItem(
                             modifier = Modifier.size(15.dp)
                         )
                     }
-                    if (showTelemetry && message.tokenCountEstimate > 0) {
-                        val sec = message.durationMs / 1000.0
-                        val tokSec = if (sec > 0.05) message.tokenCountEstimate / sec else 0.0
-                        val stats = if (tokSec > 0.0) {
-                            String.format(Locale.US, "%d tok • %.1f tok/s", message.tokenCountEstimate, tokSec)
-                        } else {
-                            "${message.tokenCountEstimate} tok"
-                        }
+                    if (telemetryText != null) {
                         Text(
-                            text = stats,
+                            text = telemetryText,
                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -679,13 +762,15 @@ fun AtomicMessageItem(
 private fun androidx.compose.material3.ColorScheme.surfaceHighOrContainer(): Color =
     surfaceContainerHigh
 
-private data class AssistantSectionSplit(
+internal data class AssistantSectionSplit(
     val headerTitle: String,
     val collapsibleBody: String,
-    val mainBody: String
+    val mainBody: String,
+    val isThinking: Boolean = false,
+    val isThinkingInProgress: Boolean = false
 )
 
-private fun splitAssistantContent(
+internal fun splitAssistantContent(
     content: String,
     isCurrentlyStreaming: Boolean
 ): AssistantSectionSplit {
@@ -702,24 +787,41 @@ private fun splitAssistantContent(
         }
     }
 
-    val openTag = "<think>"
-    val closeTag = "</think>"
-    val openIdx = content.indexOf(openTag)
-    val closeIdx = content.indexOf(closeTag)
+    val tagPairs = listOf(
+        "<think>" to "</think>",
+        "<|think|>" to "<|/think|>",
+        "<thought>" to "</thought>"
+    )
 
-    if (closeIdx >= 0) {
-        val thinkStart = if (openIdx in 0 until closeIdx) openIdx + openTag.length else 0
-        val thinkingBody = content.substring(thinkStart, closeIdx).trim()
-        val answerBody = content.substring(closeIdx + closeTag.length).trimStart()
-        val header = if (isCurrentlyStreaming && answerBody.isBlank()) "Pensando..." else "Pensamento"
-        return AssistantSectionSplit(header, thinkingBody, answerBody)
-    }
+    for ((openTag, closeTag) in tagPairs) {
+        val openIdx = content.indexOf(openTag)
+        val closeIdx = content.indexOf(closeTag)
 
-    if (openIdx >= 0) {
-        val beforeThink = content.substring(0, openIdx).trim()
-        val thinkingBody = content.substring(openIdx + openTag.length).trimStart()
-        val header = if (isCurrentlyStreaming) "Pensando..." else "Pensamento"
-        return AssistantSectionSplit(header, thinkingBody, beforeThink)
+        if (closeIdx >= 0) {
+            val thinkStart = if (openIdx in 0 until closeIdx) openIdx + openTag.length else 0
+            val thinkingBody = content.substring(thinkStart, closeIdx).trim()
+            val answerBody = content.substring(closeIdx + closeTag.length).trimStart()
+            return AssistantSectionSplit(
+                headerTitle = "Pensamento",
+                collapsibleBody = thinkingBody,
+                mainBody = answerBody,
+                isThinking = true,
+                isThinkingInProgress = false
+            )
+        }
+
+        if (openIdx >= 0) {
+            val beforeThink = content.substring(0, openIdx).trim()
+            val thinkingBody = content.substring(openIdx + openTag.length).trimStart()
+            val header = if (isCurrentlyStreaming) "Pensando..." else "Pensamento"
+            return AssistantSectionSplit(
+                headerTitle = header,
+                collapsibleBody = thinkingBody,
+                mainBody = beforeThink,
+                isThinking = true,
+                isThinkingInProgress = isCurrentlyStreaming
+            )
+        }
     }
 
     return AssistantSectionSplit("", "", content)
@@ -734,7 +836,10 @@ fun AtomicChatInputBar(
     onRemoveAttachment: (String) -> Unit,
     onSend: () -> Unit,
     onStop: () -> Unit,
-    onOpenPlusMenu: () -> Unit
+    onOpenPlusMenu: () -> Unit,
+    thinkingCapability: ThinkingCapability = ThinkingCapability(),
+    selectedThinkingMode: String = "off",
+    onSelectThinkingMode: (String) -> Unit = {}
 ) {
     Surface(
         shape = RoundedCornerShape(24.dp),
@@ -834,16 +939,27 @@ fun AtomicChatInputBar(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(
-                    onClick = onOpenPlusMenu,
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("assistant_picker_button")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.Add,
-                        contentDescription = "Anexar arquivo ou imagem",
-                        tint = MaterialTheme.colorScheme.onSurface
+                    IconButton(
+                        onClick = onOpenPlusMenu,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("assistant_picker_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Add,
+                            contentDescription = "Anexar arquivo ou imagem",
+                            tint = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+
+                    ThinkingModeBulbButton(
+                        capability = thinkingCapability,
+                        selectedMode = selectedThinkingMode,
+                        onSelectMode = onSelectThinkingMode
                     )
                 }
 
@@ -891,6 +1007,143 @@ fun AtomicChatInputBar(
             }
         }
     }
+}
+
+@Composable
+private fun ThinkingModeBulbButton(
+    capability: ThinkingCapability,
+    selectedMode: String,
+    onSelectMode: (String) -> Unit
+) {
+    var showModesMenu by remember { mutableStateOf(false) }
+
+    if (!capability.isSupported) {
+        IconButton(
+            onClick = {},
+            enabled = false,
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .testTag("thinking_mode_button")
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Lightbulb,
+                contentDescription = "Pensamento não suportado pelo modelo",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+            )
+        }
+        return
+    }
+
+    val isEnabled = selectedMode != "off"
+    val hasEffortLevels = capability.supportedModes.size > 2
+    val activeTint = if (isEnabled) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    Box {
+        Surface(
+            onClick = {
+                if (hasEffortLevels) {
+                    showModesMenu = true
+                } else {
+                    val next = if (isEnabled) "off" else {
+                        capability.supportedModes.firstOrNull { it != "off" } ?: "on"
+                    }
+                    onSelectMode(next)
+                }
+            },
+            shape = RoundedCornerShape(18.dp),
+            color = if (isEnabled) {
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+            } else {
+                Color.Transparent
+            },
+            border = if (isEnabled) {
+                BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
+            } else {
+                null
+            },
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .testTag("thinking_mode_button")
+        ) {
+            Row(
+                modifier = Modifier.padding(
+                    horizontal = if (hasEffortLevels && isEnabled) 10.dp else 10.dp,
+                    vertical = 8.dp
+                ),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Icon(
+                    imageVector = if (isEnabled) Icons.Filled.Lightbulb else Icons.Outlined.Lightbulb,
+                    contentDescription = if (isEnabled) "Pensamento ativo" else "Pensamento desativado",
+                    tint = activeTint,
+                    modifier = Modifier.size(20.dp)
+                )
+                if (hasEffortLevels && isEnabled) {
+                    Text(
+                        text = shortThinkingBadge(selectedMode),
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = activeTint
+                    )
+                }
+            }
+        }
+
+        DropdownMenu(
+            expanded = showModesMenu,
+            onDismissRequest = { showModesMenu = false }
+        ) {
+            capability.supportedModes.forEach { mode ->
+                val isSelected = mode == selectedMode
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = formatThinkingModeLabel(mode),
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                        )
+                    },
+                    trailingIcon = {
+                        if (isSelected) {
+                            Icon(
+                                imageVector = Icons.Filled.Check,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    },
+                    onClick = {
+                        showModesMenu = false
+                        onSelectMode(mode)
+                    }
+                )
+            }
+        }
+    }
+}
+
+private fun formatThinkingModeLabel(mode: String): String = when (mode.lowercase(Locale.US)) {
+    "off" -> "Desativado"
+    "on" -> "Ativado"
+    "minimal" -> "Minimal"
+    "low" -> "Low"
+    "medium" -> "Medium"
+    "high" -> "High"
+    "xhigh" -> "XHigh"
+    else -> mode.replaceFirstChar { it.uppercase(Locale.US) }
+}
+
+private fun shortThinkingBadge(mode: String): String = when (mode.lowercase(Locale.US)) {
+    "minimal" -> "Min"
+    "low" -> "Low"
+    "medium" -> "Med"
+    "high" -> "High"
+    "xhigh" -> "XHigh"
+    else -> mode.replaceFirstChar { it.uppercase(Locale.US) }
 }
 
 @OptIn(ExperimentalFoundationApi::class)

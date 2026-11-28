@@ -14,10 +14,12 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -81,6 +83,9 @@ fun ChatScreen(
     val pendingAttachments by viewModel.pendingAttachments.collectAsStateWithLifecycle()
     val isGenerating by viewModel.isGenerating.collectAsStateWithLifecycle()
     val engineStatus by viewModel.engineStatus.collectAsStateWithLifecycle()
+    val thinkingCapability by viewModel.thinkingCapability.collectAsStateWithLifecycle()
+    val selectedThinkingMode by viewModel.selectedThinkingMode.collectAsStateWithLifecycle()
+    val promptProgress by viewModel.promptProgress.collectAsStateWithLifecycle()
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
 
     var showModelSheet by remember { mutableStateOf(false) }
@@ -121,9 +126,30 @@ fun ChatScreen(
         }
     }
 
-    LaunchedEffect(messages.size, messages.lastOrNull()?.content?.length) {
+    var autoScrollPinned by remember(activeConversation?.id) { mutableStateOf(true) }
+
+    LaunchedEffect(listState.isScrollInProgress, listState.canScrollForward) {
+        if (listState.isScrollInProgress) {
+            autoScrollPinned = !listState.canScrollForward
+        }
+    }
+
+    LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
+            autoScrollPinned = true
+            val targetIdx = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(messages.size)
+            listState.scrollToItem(targetIdx)
+        }
+    }
+
+    LaunchedEffect(
+        messages.lastOrNull()?.content?.length,
+        promptProgress?.processedTokens,
+        isGenerating
+    ) {
+        if (autoScrollPinned && messages.isNotEmpty()) {
+            val targetIdx = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(messages.size)
+            listState.scrollToItem(targetIdx)
         }
     }
 
@@ -185,6 +211,7 @@ fun ChatScreen(
                                     isCurrentlyStreaming = isStreamingThis,
                                     showTelemetry = preferences.showTokenTelemetry,
                                     engineStatus = engineStatus,
+                                    promptProgress = if (isStreamingThis) promptProgress else null,
                                     onCopyContent = { text ->
                                         clipboardManager.setText(AnnotatedString(text))
                                         scope.launch {
@@ -192,6 +219,9 @@ fun ChatScreen(
                                         }
                                     }
                                 )
+                            }
+                            item(key = "chat_bottom_anchor") {
+                                Spacer(modifier = Modifier.height(6.dp))
                             }
                         }
 
@@ -215,7 +245,10 @@ fun ChatScreen(
                         onRemoveAttachment = viewModel::removeAttachment,
                         onSend = { viewModel.sendMessage() },
                         onStop = viewModel::stopGeneration,
-                        onOpenPlusMenu = { showPlusSheet = true }
+                        onOpenPlusMenu = { showPlusSheet = true },
+                        thinkingCapability = thinkingCapability,
+                        selectedThinkingMode = selectedThinkingMode,
+                        onSelectThinkingMode = viewModel::setThinkingMode
                     )
                 }
 
