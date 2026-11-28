@@ -358,6 +358,21 @@ struct has_input_chat_kwargs : std::false_type {};
 
 template <typename T>
 struct has_input_chat_kwargs<T, std::void_t<decltype(std::declval<T &>().chat_template_kwargs)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct has_prompt_str : std::false_type {};
+
+template <typename T>
+struct has_prompt_str<T, std::void_t<decltype(std::declval<const T &>().str())>> : std::true_type {};
+
+template <typename PromptT>
+std::string extract_chat_prompt_str(const PromptT & prompt) {
+    if constexpr (has_prompt_str<PromptT>::value) {
+        return prompt.str();
+    } else {
+        return std::string(prompt);
+    }
+}
 #endif
 
 std::string to_upper_ascii(const std::string & input) {
@@ -1123,8 +1138,9 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
                     }
                 }
                 const auto chat_params = common_chat_templates_apply(tmpls.get(), inputs);
-                if (!chat_params.prompt.empty()) {
-                    prompt_text = chat_params.prompt;
+                std::string rendered_jinja = extract_chat_prompt_str(chat_params.prompt);
+                if (!rendered_jinja.empty()) {
+                    prompt_text = std::move(rendered_jinja);
                     template_source = "GGUF-Jinja";
                 }
             }
