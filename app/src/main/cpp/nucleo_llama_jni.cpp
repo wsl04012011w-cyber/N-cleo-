@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -20,6 +21,9 @@
 #include <vector>
 
 #include "llama.h"
+#ifdef NUCLEO_HAS_LLAMA_COMMON
+#include "chat.h"
+#endif
 
 #define LOG_TAG "NucleoLlamaJNI"
 
@@ -85,6 +89,9 @@ llama_model * g_model = nullptr;
 llama_context * g_ctx = nullptr;
 std::string g_loaded_model_path;
 int32_t g_loaded_ctx_size = 0;
+std::string g_loaded_kv_type_k = "F16";
+std::string g_loaded_kv_type_v = "F16";
+std::string g_loaded_fa_mode = "AUTO";
 std::vector<llama_token> g_cached_tokens;
 std::atomic<bool> g_cancel_requested{false};
 std::atomic<bool> g_backend_initialized{false};
@@ -123,6 +130,9 @@ void unload_locked() {
     }
     g_loaded_model_path.clear();
     g_loaded_ctx_size = 0;
+    g_loaded_kv_type_k = "F16";
+    g_loaded_kv_type_v = "F16";
+    g_loaded_fa_mode = "AUTO";
     g_cached_tokens.clear();
 }
 
@@ -312,11 +322,117 @@ void configure_model_load_params(ModelParams & mparams, LoadProgressState & prog
     );
 }
 
+template <typename T, typename = void>
+struct has_type_k : std::false_type {};
+
+template <typename T>
+struct has_type_k<T, std::void_t<decltype(std::declval<T &>().type_k)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct has_type_v : std::false_type {};
+
+template <typename T>
+struct has_type_v<T, std::void_t<decltype(std::declval<T &>().type_v)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct has_flash_attn_type : std::false_type {};
+
+template <typename T>
+struct has_flash_attn_type<T, std::void_t<decltype(std::declval<T &>().flash_attn_type)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct has_flash_attn_bool : std::false_type {};
+
+template <typename T>
+struct has_flash_attn_bool<T, std::void_t<decltype(std::declval<T &>().flash_attn)>> : std::true_type {};
+
+#ifdef NUCLEO_HAS_LLAMA_COMMON
+template <typename T, typename = void>
+struct has_input_enable_thinking : std::false_type {};
+
+template <typename T>
+struct has_input_enable_thinking<T, std::void_t<decltype(std::declval<T &>().enable_thinking)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct has_input_chat_kwargs : std::false_type {};
+
+template <typename T>
+struct has_input_chat_kwargs<T, std::void_t<decltype(std::declval<T &>().chat_template_kwargs)>> : std::true_type {};
+#endif
+
+std::string to_upper_ascii(const std::string & input) {
+    std::string out = input;
+    for (char & ch : out) {
+        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
+std::string normalize_kv_label(const std::string & raw) {
+    const std::string u = to_upper_ascii(raw);
+    if (u == "Q8_0" || u == "Q8") return "Q8_0";
+    if (u == "Q5_1") return "Q5_1";
+    if (u == "Q5_0" || u == "Q5") return "Q5_0";
+    if (u == "Q4_1") return "Q4_1";
+    if (u == "Q4_0" || u == "Q4") return "Q4_0";
+    if (u == "Q6_K" || u == "Q6") {
+        LOGI("KV type %s não é suportado pelo llama.cpp; usando Q5_1 como substituto seguro", u.c_str());
+        return "Q5_1";
+    }
+    return "F16";
+}
+
+enum ggml_type kv_label_to_ggml_type(const std::string & label) {
+    if (label == "Q8_0") return GGML_TYPE_Q8_0;
+    if (label == "Q5_1") return GGML_TYPE_Q5_1;
+    if (label == "Q5_0") return GGML_TYPE_Q5_0;
+    if (label == "Q4_1") return GGML_TYPE_Q4_1;
+    if (label == "Q4_0") return GGML_TYPE_Q4_0;
+    return GGML_TYPE_F16;
+}
+
+std::string normalize_fa_label(const std::string & raw, const std::string & kv_v_label) {
+    const std::string u = to_upper_ascii(raw);
+    std::string norm = "AUTO";
+    if (u == "ENABLED" || u == "ON" || u == "TRUE" || u == "1") {
+        norm = "ENABLED";
+    } else if (u == "DISABLED" || u == "OFF" || u == "FALSE" || u == "0") {
+        norm = "DISABLED";
+    }
+    if (kv_v_label != "F16" && norm == "DISABLED") {
+        LOGI("KV type_v=%s exige Flash Attention; promovendo FA para ENABLED", kv_v_label.c_str());
+        norm = "ENABLED";
+    }
+    return norm;
+}
+
 template <typename ContextParams>
-void configure_context_params(ContextParams & cparams) {
+void configure_context_params(
+    ContextParams & cparams,
+    const std::string & kv_k_label,
+    const std::string & kv_v_label,
+    const std::string & fa_label
+) {
     if constexpr (has_abort_callback<ContextParams>::value) {
         cparams.abort_callback = nucleo_abort_callback;
         cparams.abort_callback_data = nullptr;
+    }
+    if constexpr (has_type_k<ContextParams>::value) {
+        cparams.type_k = kv_label_to_ggml_type(kv_k_label);
+    }
+    if constexpr (has_type_v<ContextParams>::value) {
+        cparams.type_v = kv_label_to_ggml_type(kv_v_label);
+    }
+    if constexpr (has_flash_attn_type<ContextParams>::value) {
+        if (fa_label == "ENABLED") {
+            cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        } else if (fa_label == "DISABLED") {
+            cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        } else {
+            cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        }
+    } else if constexpr (has_flash_attn_bool<ContextParams>::value) {
+        cparams.flash_attn = (fa_label == "ENABLED") || (fa_label == "AUTO" && kv_v_label != "F16");
     }
 }
 
@@ -722,7 +838,10 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
     JNIEnv * env,
     jobject /* thiz */,
     jstring jmodel_path,
-    jint n_ctx_requested
+    jint n_ctx_requested,
+    jstring jkv_type_k,
+    jstring jkv_type_v,
+    jstring jfa_mode
 ) {
     std::lock_guard<std::mutex> lock(g_engine_mutex);
     ensure_backend_init();
@@ -734,98 +853,159 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
         return JNI_FALSE;
     }
 
-    const int32_t target_ctx = std::clamp(static_cast<int32_t>(n_ctx_requested), 512, 8192);
+    const int32_t target_ctx = std::clamp(static_cast<int32_t>(n_ctx_requested), 512, 32768);
+    std::string kv_k_label = normalize_kv_label(jstring_to_std(env, jkv_type_k));
+    std::string kv_v_label = normalize_kv_label(jstring_to_std(env, jkv_type_v));
+    std::string fa_label = normalize_fa_label(jstring_to_std(env, jfa_mode), kv_v_label);
+
     if (g_model != nullptr && g_ctx != nullptr &&
-        g_loaded_model_path == model_path && g_loaded_ctx_size == target_ctx) {
-        LOGI("nativeLoadModel: reutilizando modelo já em memória (%s, n_ctx=%d)",
-             model_path.c_str(), target_ctx);
+        g_loaded_model_path == model_path &&
+        g_loaded_ctx_size == target_ctx &&
+        g_loaded_kv_type_k == kv_k_label &&
+        g_loaded_kv_type_v == kv_v_label &&
+        g_loaded_fa_mode == fa_label) {
+        LOGI("nativeLoadModel: reutilizando modelo já em memória (%s, n_ctx=%d, kv=%s/%s, fa=%s)",
+             model_path.c_str(), target_ctx, kv_k_label.c_str(), kv_v_label.c_str(), fa_label.c_str());
         return JNI_TRUE;
     }
 
-    uint64_t file_size_bytes = 0;
-    if (!verify_gguf_file(model_path, file_size_bytes)) {
-        return JNI_FALSE;
-    }
-
-    unload_locked();
-
-    const uint64_t mem_avail_bytes = get_mem_available_bytes();
-    const double model_mb = static_cast<double>(file_size_bytes) / (1024.0 * 1024.0);
-    const double mem_avail_mb = static_cast<double>(mem_avail_bytes) / (1024.0 * 1024.0);
-    // Com -O3 + dotprod/fp16, repack KleidiAI é rápido; só desativa se a RAM livre estiver abaixo de modelo + 256 MB.
-    bool use_extra_bufts = (mem_avail_bytes == 0) || (mem_avail_bytes >= file_size_bytes + 256ULL * 1024ULL * 1024ULL);
-
+    const bool can_reuse_loaded_weights = (g_model != nullptr && g_loaded_model_path == model_path);
     const auto load_t0 = std::chrono::steady_clock::now();
-    LOGI("nativeLoadModel: iniciando carga de %s (%.1f MB), mem_avail=%.1f MB, extra_bufts=%d, n_ctx=%d",
-         model_path.c_str(),
-         model_mb,
-         mem_avail_mb,
-         use_extra_bufts ? 1 : 0,
-         target_ctx);
 
-    LoadProgressState progress_state{};
-    llama_model_params mparams = llama_model_default_params();
-    configure_model_load_params(mparams, progress_state, use_extra_bufts);
-    mparams.n_gpu_layers = llama_supports_gpu_offload() ? 99 : 0;
-
-    g_model = llama_model_load_from_file(model_path.c_str(), mparams);
-    if (g_model == nullptr && use_extra_bufts && !g_cancel_requested.load()) {
-        LOGI("Carga com extra_bufts falhou; tentando novamente em modo low-RAM (use_extra_bufts=0)...");
-        progress_state.last_pct = -1;
-        configure_model_load_params(mparams, progress_state, false);
-        g_model = llama_model_load_from_file(model_path.c_str(), mparams);
-        use_extra_bufts = false;
-    }
-    if (g_model == nullptr) {
-        if (g_cancel_requested.load()) {
-            LOGI("Carga GGUF interrompida por cancelamento do usuário");
-        } else {
-            LOGE("Falha ao carregar modelo GGUF: %s", model_path.c_str());
+    if (can_reuse_loaded_weights) {
+        LOGI("nativeLoadModel: reconfigurando contexto em memória (%s, n_ctx %d->%d, kv %s/%s->%s/%s, fa %s->%s)",
+             model_path.c_str(),
+             g_loaded_ctx_size, target_ctx,
+             g_loaded_kv_type_k.c_str(), g_loaded_kv_type_v.c_str(),
+             kv_k_label.c_str(), kv_v_label.c_str(),
+             g_loaded_fa_mode.c_str(), fa_label.c_str());
+        if (g_ctx != nullptr) {
+            llama_free(g_ctx);
+            g_ctx = nullptr;
         }
-        return JNI_FALSE;
-    }
+        g_loaded_ctx_size = 0;
+        g_cached_tokens.clear();
+    } else {
+        uint64_t file_size_bytes = 0;
+        if (!verify_gguf_file(model_path, file_size_bytes)) {
+            return JNI_FALSE;
+        }
 
-    const auto load_t1 = std::chrono::steady_clock::now();
-    const auto load_ms = std::chrono::duration_cast<std::chrono::milliseconds>(load_t1 - load_t0).count();
-    LOGI("llama_model_load_from_file concluído em %lld ms (extra_bufts=%d)",
-         static_cast<long long>(load_ms), use_extra_bufts ? 1 : 0);
-
-    if (g_cancel_requested.load()) {
-        LOGI("Carga abortada por cancelamento do usuário");
         unload_locked();
-        return JNI_FALSE;
+
+        const uint64_t mem_avail_bytes = get_mem_available_bytes();
+        const double model_mb = static_cast<double>(file_size_bytes) / (1024.0 * 1024.0);
+        const double mem_avail_mb = static_cast<double>(mem_avail_bytes) / (1024.0 * 1024.0);
+        // Com -O3 + dotprod/fp16, repack KleidiAI é rápido; só desativa se a RAM livre estiver abaixo de modelo + 256 MB.
+        bool use_extra_bufts = (mem_avail_bytes == 0) || (mem_avail_bytes >= file_size_bytes + 256ULL * 1024ULL * 1024ULL);
+
+        LOGI("nativeLoadModel: iniciando carga de %s (%.1f MB), mem_avail=%.1f MB, extra_bufts=%d, n_ctx=%d, kv=%s/%s, fa=%s",
+             model_path.c_str(),
+             model_mb,
+             mem_avail_mb,
+             use_extra_bufts ? 1 : 0,
+             target_ctx,
+             kv_k_label.c_str(),
+             kv_v_label.c_str(),
+             fa_label.c_str());
+
+        LoadProgressState progress_state{};
+        llama_model_params mparams = llama_model_default_params();
+        configure_model_load_params(mparams, progress_state, use_extra_bufts);
+        mparams.n_gpu_layers = llama_supports_gpu_offload() ? 99 : 0;
+
+        g_model = llama_model_load_from_file(model_path.c_str(), mparams);
+        if (g_model == nullptr && use_extra_bufts && !g_cancel_requested.load()) {
+            LOGI("Carga com extra_bufts falhou; tentando novamente em modo low-RAM (use_extra_bufts=0)...");
+            progress_state.last_pct = -1;
+            configure_model_load_params(mparams, progress_state, false);
+            g_model = llama_model_load_from_file(model_path.c_str(), mparams);
+            use_extra_bufts = false;
+        }
+        if (g_model == nullptr) {
+            if (g_cancel_requested.load()) {
+                LOGI("Carga GGUF interrompida por cancelamento do usuário");
+            } else {
+                LOGE("Falha ao carregar modelo GGUF: %s", model_path.c_str());
+            }
+            return JNI_FALSE;
+        }
+
+        const auto load_t1 = std::chrono::steady_clock::now();
+        const auto load_ms = std::chrono::duration_cast<std::chrono::milliseconds>(load_t1 - load_t0).count();
+        LOGI("llama_model_load_from_file concluído em %lld ms (extra_bufts=%d)",
+             static_cast<long long>(load_ms), use_extra_bufts ? 1 : 0);
+
+        if (g_cancel_requested.load()) {
+            LOGI("Carga abortada por cancelamento do usuário");
+            unload_locked();
+            return JNI_FALSE;
+        }
     }
 
+    const auto ctx_t0 = std::chrono::steady_clock::now();
+    int32_t effective_ctx = target_ctx;
     llama_context_params cparams = llama_context_default_params();
-    cparams.n_ctx = static_cast<uint32_t>(target_ctx);
+    cparams.n_ctx = static_cast<uint32_t>(effective_ctx);
     cparams.n_batch = 512;
     cparams.n_ubatch = 256;
     cparams.n_threads = recommended_decode_threads();
     cparams.n_threads_batch = recommended_prefill_threads();
-    configure_context_params(cparams);
+    configure_context_params(cparams, kv_k_label, kv_v_label, fa_label);
 
     g_ctx = llama_init_from_model(g_model, cparams);
+    if (g_ctx == nullptr && effective_ctx > 4096) {
+        const int32_t fallback_ctx = std::max<int32_t>(4096, effective_ctx / 2);
+        LOGI("Falha ao alocar contexto n_ctx=%d; tentando fallback para n_ctx=%d...", effective_ctx, fallback_ctx);
+        effective_ctx = fallback_ctx;
+        cparams.n_ctx = static_cast<uint32_t>(effective_ctx);
+        g_ctx = llama_init_from_model(g_model, cparams);
+    }
+    if (g_ctx == nullptr && (kv_k_label != "F16" || kv_v_label != "F16" || fa_label != "AUTO")) {
+        LOGI("Contexto com kv=%s/%s fa=%s falhou para este modelo; tentando fallback seguro (F16/F16/AUTO)...",
+             kv_k_label.c_str(), kv_v_label.c_str(), fa_label.c_str());
+        kv_k_label = "F16";
+        kv_v_label = "F16";
+        fa_label = "AUTO";
+        configure_context_params(cparams, kv_k_label, kv_v_label, fa_label);
+        g_ctx = llama_init_from_model(g_model, cparams);
+    }
     if (g_ctx == nullptr) {
-        LOGE("Falha ao criar contexto llama.cpp (n_ctx=%d)", target_ctx);
+        LOGE("Falha ao criar contexto llama.cpp (n_ctx=%d)", effective_ctx);
         unload_locked();
         return JNI_FALSE;
     }
 
     const auto ctx_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - load_t1
+        std::chrono::steady_clock::now() - ctx_t0
     ).count();
 
     g_loaded_model_path = model_path;
-    g_loaded_ctx_size = target_ctx;
+    g_loaded_ctx_size = effective_ctx;
+    g_loaded_kv_type_k = kv_k_label;
+    g_loaded_kv_type_v = kv_v_label;
+    g_loaded_fa_mode = fa_label;
     g_cached_tokens.clear();
-    LOGI("Contexto criado em %lld ms (n_ctx=%d, threads_decode=%d, threads_prefill=%d, big_cores=%d, hw_cores=%u)",
+    LOGI("Contexto criado em %lld ms (n_ctx=%d, kv_k=%s, kv_v=%s, fa=%s, threads_decode=%d, threads_prefill=%d, big_cores=%d, hw_cores=%u)",
          static_cast<long long>(ctx_ms),
-         target_ctx,
+         effective_ctx,
+         kv_k_label.c_str(),
+         kv_v_label.c_str(),
+         fa_label.c_str(),
          cparams.n_threads,
          cparams.n_threads_batch,
          detect_big_core_count(),
          std::thread::hardware_concurrency());
     return JNI_TRUE;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_example_engine_LlamaCppNativeBridge_nativeGetContextSize(
+    JNIEnv * /* env */,
+    jobject /* thiz */
+) {
+    std::lock_guard<std::mutex> lock(g_engine_mutex);
+    return static_cast<jint>(g_loaded_ctx_size);
 }
 
 JNIEXPORT void JNICALL
@@ -859,6 +1039,7 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
     jfloat repeat_penalty,
     jint max_tokens,
     jstring jthinking_mode,
+    jboolean juse_jinja,
     jobject callback
 ) {
     std::lock_guard<std::mutex> lock(g_engine_mutex);
@@ -906,22 +1087,59 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
         });
     }
 
-    const char * tmpl = llama_model_chat_template(g_model, nullptr);
-    std::vector<char> formatted(4096);
-    int32_t formatted_len = invoke_chat_template(
-        llama_chat_apply_template,
-        g_model,
-        tmpl,
-        chat_msgs.data(),
-        chat_msgs.size(),
-        true,
-        formatted.data(),
-        static_cast<int32_t>(formatted.size())
-    );
+    const std::string thinking_mode = jstring_to_std(env, jthinking_mode);
+    const std::string mode_lower = to_lower_ascii(thinking_mode);
+    const bool use_jinja = (juse_jinja == JNI_TRUE);
 
-    if (formatted_len > static_cast<int32_t>(formatted.size())) {
-        formatted.resize(static_cast<size_t>(formatted_len) + 1);
-        formatted_len = invoke_chat_template(
+    std::string prompt_text;
+    const char * template_source = "ChatML-fallback";
+
+#ifdef NUCLEO_HAS_LLAMA_COMMON
+    if (use_jinja) {
+        try {
+            auto tmpls = common_chat_templates_init(g_model, "");
+            if (tmpls) {
+                common_chat_templates_inputs inputs;
+                inputs.add_generation_prompt = true;
+                inputs.use_jinja = true;
+                inputs.messages.reserve(role_storage.size());
+                for (size_t i = 0; i < role_storage.size(); ++i) {
+                    common_chat_msg cmsg;
+                    cmsg.role = role_storage[i];
+                    cmsg.content = content_storage[i];
+                    inputs.messages.push_back(std::move(cmsg));
+                }
+                if constexpr (has_input_enable_thinking<common_chat_templates_inputs>::value) {
+                    inputs.enable_thinking = (mode_lower != "off");
+                }
+                if constexpr (has_input_chat_kwargs<common_chat_templates_inputs>::value) {
+                    if (mode_lower == "off") {
+                        inputs.chat_template_kwargs["enable_thinking"] = "false";
+                    } else if (mode_lower == "on") {
+                        inputs.chat_template_kwargs["enable_thinking"] = "true";
+                    } else if (!mode_lower.empty()) {
+                        inputs.chat_template_kwargs["enable_thinking"] = "true";
+                        inputs.chat_template_kwargs["reasoning_effort"] = "\"" + mode_lower + "\"";
+                    }
+                }
+                const auto chat_params = common_chat_templates_apply(tmpls.get(), inputs);
+                if (!chat_params.prompt.empty()) {
+                    prompt_text = chat_params.prompt;
+                    template_source = "GGUF-Jinja";
+                }
+            }
+        } catch (const std::exception & ex) {
+            LOGI("Template Jinja falhou (%s); usando fallback padrão GGUF", ex.what());
+        } catch (...) {
+            LOGI("Template Jinja lançou exceção desconhecida; usando fallback padrão GGUF");
+        }
+    }
+#endif
+
+    if (prompt_text.empty()) {
+        const char * tmpl = llama_model_chat_template(g_model, nullptr);
+        std::vector<char> formatted(4096);
+        int32_t formatted_len = invoke_chat_template(
             llama_chat_apply_template,
             g_model,
             tmpl,
@@ -931,25 +1149,37 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
             formatted.data(),
             static_cast<int32_t>(formatted.size())
         );
-    }
 
-    std::string prompt_text;
-    const bool used_model_template = (formatted_len > 0);
-    if (used_model_template) {
-        prompt_text.assign(formatted.data(), static_cast<size_t>(formatted_len));
-    } else {
-        // Fallback ChatML caso o GGUF não tenha metadado de chat_template ou template Jinja complexo
-        for (size_t i = 0; i < chat_msgs.size(); ++i) {
-            prompt_text += "<|im_start|>";
-            prompt_text += chat_msgs[i].role;
-            prompt_text += "\n";
-            prompt_text += chat_msgs[i].content;
-            prompt_text += "<|im_end|>\n";
+        if (formatted_len > static_cast<int32_t>(formatted.size())) {
+            formatted.resize(static_cast<size_t>(formatted_len) + 1);
+            formatted_len = invoke_chat_template(
+                llama_chat_apply_template,
+                g_model,
+                tmpl,
+                chat_msgs.data(),
+                chat_msgs.size(),
+                true,
+                formatted.data(),
+                static_cast<int32_t>(formatted.size())
+            );
         }
-        prompt_text += "<|im_start|>assistant\n";
+
+        if (formatted_len > 0) {
+            prompt_text.assign(formatted.data(), static_cast<size_t>(formatted_len));
+            template_source = use_jinja ? "GGUF-BuiltInFallback" : "GGUF-BuiltIn";
+        } else {
+            for (size_t i = 0; i < chat_msgs.size(); ++i) {
+                prompt_text += "<|im_start|>";
+                prompt_text += chat_msgs[i].role;
+                prompt_text += "\n";
+                prompt_text += chat_msgs[i].content;
+                prompt_text += "<|im_end|>\n";
+            }
+            prompt_text += "<|im_start|>assistant\n";
+            template_source = "ChatML-fallback";
+        }
     }
 
-    const std::string thinking_mode = jstring_to_std(env, jthinking_mode);
     const std::string tmpl_lower = to_lower_ascii(collect_combined_template_locked());
     apply_thinking_mode_to_prompt(prompt_text, tmpl_lower, thinking_mode);
 
@@ -989,10 +1219,18 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
         return -3;
     }
 
-    if (n_prompt_tokens >= n_ctx - 40) {
-        // Trunca início preservando o final mais recente para caber na janela de contexto
-        const int32_t keep = std::max(64, n_ctx / 2);
-        prompt_tokens.erase(prompt_tokens.begin(), prompt_tokens.end() - std::min<int32_t>(keep, n_prompt_tokens));
+    const int32_t min_gen_reserve = std::clamp<int32_t>(
+        static_cast<int32_t>(max_tokens) / 4,
+        128,
+        std::max<int32_t>(256, n_ctx / 6)
+    );
+    if (n_prompt_tokens >= n_ctx - min_gen_reserve) {
+        // Reserva apenas o necessário para resposta sem desperdiçar metade do contexto
+        const int32_t keep = std::max<int32_t>(128, n_ctx - min_gen_reserve);
+        const int32_t drop_count = std::max<int32_t>(0, n_prompt_tokens - keep);
+        LOGI("Prompt excedeu n_ctx=%d (%d tokens); mantendo %d tokens recentes (removidos %d)",
+             n_ctx, n_prompt_tokens, keep, drop_count);
+        prompt_tokens.erase(prompt_tokens.begin(), prompt_tokens.begin() + drop_count);
         n_prompt_tokens = static_cast<int32_t>(prompt_tokens.size());
     }
 
@@ -1020,9 +1258,10 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
     g_cached_tokens.resize(n_match);
 
     const int32_t tokens_to_eval = n_prompt_tokens - static_cast<int32_t>(n_match);
-    LOGI("Prompt pronto: msgs=%d, template=%s, think_prefix=%d, chars=%zu, tokens=%d, kv_reuse=%zu, novos=%d, n_ctx=%d",
+    LOGI("Prompt pronto: msgs=%d, template=%s (jinja=%d), think_prefix=%d, chars=%zu, tokens=%d, kv_reuse=%zu, novos=%d, n_ctx=%d",
          static_cast<int>(msg_count),
-         used_model_template ? "GGUF" : "ChatML-fallback",
+         template_source,
+         use_jinja ? 1 : 0,
          prompt_opens_think ? 1 : 0,
          prompt_text.size(),
          n_prompt_tokens,
@@ -1030,9 +1269,9 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
          tokens_to_eval,
          n_ctx);
 
-    // Prefill em chunks de até 32 tokens para logs granulares, progresso em tempo real e cancelamento responsivo
+    // Prefill em chunks adaptativos (32 ou 64 tokens para prompts longos) mantendo progresso e cancelamento responsivos
     const auto prefill_t0 = std::chrono::steady_clock::now();
-    const int32_t chunk_size = 32;
+    const int32_t chunk_size = (tokens_to_eval > 512) ? 64 : 32;
     int32_t prefill_processed = 0;
     if (tokens_to_eval > 0) {
         emit_prefill_progress(env, callback, on_prefill_method, 0, tokens_to_eval);

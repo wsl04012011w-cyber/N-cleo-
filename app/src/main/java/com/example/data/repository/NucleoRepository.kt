@@ -14,6 +14,7 @@ import com.example.data.local.UserPreferences
 import com.example.data.local.UserPreferencesDataStore
 import com.example.engine.ChatAttachment
 import com.example.engine.EngineCapabilities
+import com.example.engine.EngineRuntimeConfig
 import com.example.engine.EngineState
 import com.example.engine.GenerationChunk
 import com.example.engine.GenerationParameters
@@ -24,6 +25,7 @@ import com.example.ui.theme.AppThemeMode
 import com.example.util.NucleoLogger
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.Locale
@@ -115,7 +117,16 @@ class NucleoRepository(
             inferenceEngine.clearThinkingCapability()
             return false
         }
-        return inferenceEngine.preloadModel(slot)
+        val prefs = preferencesDataStore.preferencesFlow.first()
+        return inferenceEngine.preloadModel(
+            modelSlot = slot,
+            runtimeConfig = EngineRuntimeConfig(
+                kvCacheTypeK = prefs.kvCacheTypeK,
+                kvCacheTypeV = prefs.kvCacheTypeV,
+                flashAttentionMode = prefs.flashAttentionMode,
+                useJinjaTemplate = prefs.useJinjaTemplate
+            )
+        )
     }
 
     fun cancelModelPreload() {
@@ -172,7 +183,7 @@ class NucleoRepository(
                 baseName.contains("vl", true) ||
                 baseName.contains("llava", true) ||
                 baseName.contains("qwen3.5", true),
-            contextLength = 4096,
+            contextLength = 8192,
             estimatedRamGb = if (sizeBytes > 0L) ((sizeBytes / (1024f * 1024f * 1024f)) * 1.25f).coerceAtLeast(0.5f) else 2.0f,
             description = "Modelo GGUF importado diretamente do armazenamento do dispositivo.",
             isActive = false,
@@ -427,6 +438,7 @@ class NucleoRepository(
         thinkingMode: String = "on"
     ): Flow<GenerationChunk> {
         val history = messageDao.getMessagesForConversationOnce(conversation.id)
+        val prefs = preferencesDataStore.preferencesFlow.first()
         val request = InferenceRequest(
             conversationId = conversation.id,
             assistantName = conversation.assistantNameSnapshot,
@@ -442,7 +454,13 @@ class NucleoRepository(
                 repeatPenalty = conversation.repeatPenalty,
                 maxTokens = conversation.maxTokens
             ),
-            thinkingMode = thinkingMode
+            thinkingMode = thinkingMode,
+            runtimeConfig = EngineRuntimeConfig(
+                kvCacheTypeK = prefs.kvCacheTypeK,
+                kvCacheTypeV = prefs.kvCacheTypeV,
+                flashAttentionMode = prefs.flashAttentionMode,
+                useJinjaTemplate = prefs.useJinjaTemplate
+            )
         )
         return inferenceEngine.generateStream(request)
     }
@@ -454,6 +472,18 @@ class NucleoRepository(
 
     suspend fun setDefaultMaxTokens(maxTokens: Int) =
         preferencesDataStore.setDefaultMaxTokens(maxTokens)
+
+    suspend fun setEngineRuntimeSettings(
+        kvCacheTypeK: String,
+        kvCacheTypeV: String,
+        flashAttentionMode: String,
+        useJinjaTemplate: Boolean
+    ) = preferencesDataStore.setEngineRuntimeSettings(
+        kvCacheTypeK = kvCacheTypeK,
+        kvCacheTypeV = kvCacheTypeV,
+        flashAttentionMode = flashAttentionMode,
+        useJinjaTemplate = useJinjaTemplate
+    )
 
     private fun estimateTokens(text: String): Int =
         (text.trim().split(Regex("\\s+")).filter { it.isNotBlank() }.size * 1.3f).toInt().coerceAtLeast(1)

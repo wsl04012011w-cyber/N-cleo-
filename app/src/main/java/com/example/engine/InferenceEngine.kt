@@ -16,6 +16,28 @@ enum class EngineState(val labelPtBr: String) {
     ERROR("Erro no motor")
 }
 
+enum class KvCacheType(val id: String, val label: String) {
+    F16("F16", "F16"),
+    Q8_0("Q8_0", "Q8_0"),
+    Q5_1("Q5_1", "Q5_1"),
+    Q5_0("Q5_0", "Q5_0"),
+    Q4_1("Q4_1", "Q4_1"),
+    Q4_0("Q4_0", "Q4_0")
+}
+
+enum class FlashAttentionMode(val id: String, val label: String) {
+    AUTO("AUTO", "Auto"),
+    ENABLED("ENABLED", "Ativado"),
+    DISABLED("DISABLED", "Desativado")
+}
+
+data class EngineRuntimeConfig(
+    val kvCacheTypeK: String = KvCacheType.F16.id,
+    val kvCacheTypeV: String = KvCacheType.F16.id,
+    val flashAttentionMode: String = FlashAttentionMode.AUTO.id,
+    val useJinjaTemplate: Boolean = true
+)
+
 data class ChatAttachment(
     val id: String = UUID.randomUUID().toString(),
     val displayName: String,
@@ -30,7 +52,7 @@ data class GenerationParameters(
     val topP: Float = 0.9f,
     val topK: Int = 40,
     val repeatPenalty: Float = 1.1f,
-    val maxTokens: Int = 1024
+    val maxTokens: Int = 4096
 )
 
 data class ThinkingCapability(
@@ -42,7 +64,8 @@ data class ThinkingCapability(
 
 data class PromptProcessingProgress(
     val processedTokens: Int,
-    val totalTokens: Int
+    val totalTokens: Int,
+    val phaseLabel: String = "Processando prompt"
 ) {
     val percent: Int
         get() = if (totalTokens > 0) ((processedTokens * 100) / totalTokens).coerceIn(0, 100) else 0
@@ -57,7 +80,8 @@ data class InferenceRequest(
     val attachments: List<ChatAttachment> = emptyList(),
     val modelSlot: ModelSlotEntity,
     val parameters: GenerationParameters,
-    val thinkingMode: String = "on"
+    val thinkingMode: String = "on",
+    val runtimeConfig: EngineRuntimeConfig = EngineRuntimeConfig()
 )
 
 data class GenerationChunk(
@@ -67,7 +91,8 @@ data class GenerationChunk(
     val elapsedMs: Long = 0L,
     val isPrefill: Boolean = false,
     val prefillProcessedTokens: Int = 0,
-    val prefillTotalTokens: Int = 0
+    val prefillTotalTokens: Int = 0,
+    val prefillPhaseLabel: String = "Processando prompt"
 )
 
 data class EngineCapabilities(
@@ -89,7 +114,10 @@ interface InferenceEngine {
     val capabilities: EngineCapabilities
     val thinkingCapability: StateFlow<ThinkingCapability>
         get() = MutableStateFlow(ThinkingCapability())
-    suspend fun preloadModel(modelSlot: ModelSlotEntity): Boolean = true
+    suspend fun preloadModel(
+        modelSlot: ModelSlotEntity,
+        runtimeConfig: EngineRuntimeConfig = EngineRuntimeConfig()
+    ): Boolean = true
     fun cancelPreload() {}
     fun clearThinkingCapability() {}
     fun generateStream(request: InferenceRequest): Flow<GenerationChunk>

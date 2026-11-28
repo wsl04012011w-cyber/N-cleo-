@@ -40,10 +40,11 @@ else()
     set(GGML_CPU_KLEIDIAI OFF CACHE BOOL "" FORCE)
 endif()
 
-# 4. Desativa componentes de desktop/servidor e mantém apenas a engine core
+# 4. Habilita 'common' (para parser Jinja/minja em chat.h) e desativa desktop/servidor/testes
 set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
 set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
 set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_COMMON ON CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
@@ -58,7 +59,14 @@ endif()
 
 add_subdirectory("${LLAMA_CPP_DIR}" llama.cpp EXCLUDE_FROM_ALL)
 
-message(STATUS "[NucleoCMake] CMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} | C_FLAGS_DEBUG=${CMAKE_C_FLAGS_DEBUG} | CXX_FLAGS_DEBUG=${CMAKE_CXX_FLAGS_DEBUG} | GGML_CPU_ARM_ARCH=${GGML_CPU_ARM_ARCH} | GGML_CPU_KLEIDIAI=${GGML_CPU_KLEIDIAI}")
+set(NUCLEO_COMMON_TARGET "")
+if(TARGET common)
+    set(NUCLEO_COMMON_TARGET common)
+elseif(TARGET llama-common)
+    set(NUCLEO_COMMON_TARGET llama-common)
+endif()
+
+message(STATUS "[NucleoCMake] CMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} | C_FLAGS_DEBUG=${CMAKE_C_FLAGS_DEBUG} | CXX_FLAGS_DEBUG=${CMAKE_CXX_FLAGS_DEBUG} | GGML_CPU_ARM_ARCH=${GGML_CPU_ARM_ARCH} | GGML_CPU_KLEIDIAI=${GGML_CPU_KLEIDIAI} | COMMON=${NUCLEO_COMMON_TARGET}")
 if(TARGET ggml-cpu)
     get_target_property(_ggml_cpu_opts ggml-cpu COMPILE_OPTIONS)
     message(STATUS "[NucleoCMake] ggml-cpu COMPILE_OPTIONS=${_ggml_cpu_opts}")
@@ -67,6 +75,14 @@ endif()
 add_library(nucleo_llama SHARED
     nucleo_llama_jni.cpp
 )
+
+if(NUCLEO_COMMON_TARGET AND EXISTS "${LLAMA_CPP_DIR}/common/chat.h")
+    target_include_directories(nucleo_llama PRIVATE
+        "${LLAMA_CPP_DIR}/common"
+        "${LLAMA_CPP_DIR}/vendor"
+    )
+    target_compile_definitions(nucleo_llama PRIVATE NUCLEO_HAS_LLAMA_COMMON=1)
+endif()
 
 target_compile_options(nucleo_llama PRIVATE
     -O3
@@ -87,6 +103,7 @@ find_library(ANDROID_LIB android)
 
 target_link_libraries(nucleo_llama PRIVATE
     llama
+    ${NUCLEO_COMMON_TARGET}
     ggml
     ${ANDROID_LIB}
     ${LOG_LIB}

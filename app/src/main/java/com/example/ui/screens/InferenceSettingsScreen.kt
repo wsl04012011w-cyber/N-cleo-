@@ -26,14 +26,21 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -49,10 +56,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.engine.FlashAttentionMode
 import com.example.engine.GenerationParameters
+import com.example.engine.KvCacheType
 import com.example.ui.viewmodel.NucleoViewModel
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -65,6 +76,7 @@ fun InferenceSettingsScreen(
 ) {
     val activeConversation by viewModel.activeConversation.collectAsStateWithLifecycle()
     val draftConfig by viewModel.draftNewChatConfig.collectAsStateWithLifecycle()
+    val preferences by viewModel.preferences.collectAsStateWithLifecycle()
 
     val currentSystemPrompt = activeConversation?.activeSystemPrompt ?: draftConfig.systemPrompt
     val currentParams = activeConversation?.let {
@@ -83,6 +95,14 @@ fun InferenceSettingsScreen(
     var topP by remember(currentParams) { mutableFloatStateOf(currentParams.topP) }
     var topK by remember(currentParams) { mutableIntStateOf(currentParams.topK) }
     var maxTokens by remember(currentParams) { mutableIntStateOf(currentParams.maxTokens) }
+    var kvTypeK by remember(preferences.kvCacheTypeK) { mutableStateOf(preferences.kvCacheTypeK) }
+    var kvTypeV by remember(preferences.kvCacheTypeV) { mutableStateOf(preferences.kvCacheTypeV) }
+    var flashAttentionMode by remember(preferences.flashAttentionMode) {
+        mutableStateOf(preferences.flashAttentionMode)
+    }
+    var useJinjaTemplate by remember(preferences.useJinjaTemplate) {
+        mutableStateOf(preferences.useJinjaTemplate)
+    }
 
     Column(
         modifier = modifier
@@ -181,6 +201,47 @@ fun InferenceSettingsScreen(
                     onValueChange = { topK = it.roundToInt().coerceIn(1, 100) }
                 )
 
+                AtomicParameterCard(
+                    title = "Máximo de tokens na resposta",
+                    valueDisplay = maxTokens.toString(),
+                    minLabel = "512",
+                    maxLabel = "8192",
+                    value = maxTokens.toFloat(),
+                    range = 512f..8192f,
+                    tickCount = 15,
+                    description = "Define o limite máximo de tokens gerados em uma resposta antes de encerrar.",
+                    onValueChange = {
+                        val snapped = ((it / 256f).roundToInt() * 256).coerceIn(512, 8192)
+                        maxTokens = snapped
+                    }
+                )
+
+                // Card compacto: Template Jinja + Flash Attention
+                EngineExecutionCompactCard(
+                    useJinjaTemplate = useJinjaTemplate,
+                    flashAttentionMode = flashAttentionMode,
+                    onToggleJinja = { useJinjaTemplate = it },
+                    onSelectFlashAttention = { mode ->
+                        flashAttentionMode = mode
+                        if (mode == FlashAttentionMode.DISABLED.id && kvTypeV != KvCacheType.F16.id) {
+                            kvTypeV = KvCacheType.F16.id
+                        }
+                    }
+                )
+
+                // Card compacto: KV Cache (Type K e Type V em Dropdowns)
+                KvCacheCompactCard(
+                    kvTypeK = kvTypeK,
+                    kvTypeV = kvTypeV,
+                    onSelectTypeK = { kvTypeK = it },
+                    onSelectTypeV = { type ->
+                        kvTypeV = type
+                        if (type != KvCacheType.F16.id && flashAttentionMode == FlashAttentionMode.DISABLED.id) {
+                            flashAttentionMode = FlashAttentionMode.ENABLED.id
+                        }
+                    }
+                )
+
                 // Card de Prompt de Sistema ativo
                 Surface(
                     shape = RoundedCornerShape(20.dp),
@@ -218,6 +279,10 @@ fun InferenceSettingsScreen(
                 ) {
                     OutlinedButton(
                         onClick = {
+                            kvTypeK = KvCacheType.F16.id
+                            kvTypeV = KvCacheType.F16.id
+                            flashAttentionMode = FlashAttentionMode.AUTO.id
+                            useJinjaTemplate = true
                             viewModel.restoreAssistantDefaults { restoredPrompt, restoredParams ->
                                 promptText = restoredPrompt
                                 temperature = restoredParams.temperature
@@ -231,12 +296,20 @@ fun InferenceSettingsScreen(
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 48.dp)
+                            .testTag("restore_params_button")
                     ) {
                         Text("Restaurar")
                     }
 
                     Button(
                         onClick = {
+                            viewModel.setDefaultMaxTokens(maxTokens)
+                            viewModel.setEngineRuntimeSettings(
+                                kvCacheTypeK = kvTypeK,
+                                kvCacheTypeV = kvTypeV,
+                                flashAttentionMode = flashAttentionMode,
+                                useJinjaTemplate = useJinjaTemplate
+                            )
                             viewModel.applyPromptAndParameters(
                                 systemPrompt = promptText,
                                 params = GenerationParameters(
@@ -262,6 +335,310 @@ fun InferenceSettingsScreen(
                         Text("Aplicar")
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EngineExecutionCompactCard(
+    useJinjaTemplate: Boolean,
+    flashAttentionMode: String,
+    onToggleJinja: (Boolean) -> Unit,
+    onSelectFlashAttention: (String) -> Unit
+) {
+    var faExpanded by remember { mutableStateOf(false) }
+    val selectedFaLabel = FlashAttentionMode.entries
+        .firstOrNull { it.id == flashAttentionMode }?.label ?: "Auto"
+
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp)
+                ) {
+                    Text(
+                        text = "Template Jinja",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Aplica o template nativo (minja) do GGUF",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Switch(
+                    checked = useJinjaTemplate,
+                    onCheckedChange = onToggleJinja,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("jinja_template_switch")
+                )
+            }
+
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 8.dp),
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp)
+                ) {
+                    Text(
+                        text = "Flash Attention (FA)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Reduz memória em contextos longos",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Box {
+                    Surface(
+                        onClick = { faExpanded = true },
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("fa_dropdown")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = selectedFaLabel,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Icon(
+                                imageVector = if (faExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                contentDescription = "Selecionar Flash Attention",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    DropdownMenu(
+                        expanded = faExpanded,
+                        onDismissRequest = { faExpanded = false }
+                    ) {
+                        FlashAttentionMode.entries.forEach { mode ->
+                            val isSelected = mode.id == flashAttentionMode
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = mode.label,
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                                    )
+                                },
+                                trailingIcon = if (isSelected) {
+                                    {
+                                        Icon(
+                                            imageVector = Icons.Filled.Check,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                } else null,
+                                onClick = {
+                                    onSelectFlashAttention(mode.id)
+                                    faExpanded = false
+                                },
+                                modifier = Modifier.testTag("fa_option_${mode.id.lowercase(Locale.US)}")
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun KvCacheCompactCard(
+    kvTypeK: String,
+    kvTypeV: String,
+    onSelectTypeK: (String) -> Unit,
+    onSelectTypeV: (String) -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Cache KV",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = "K: $kvTypeK • V: $kvTypeV",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                KvTypeDropdownField(
+                    label = "Type K",
+                    selectedType = kvTypeK,
+                    dropdownTag = "kv_k_dropdown",
+                    optionTagPrefix = "kv_k_option_",
+                    onSelectType = onSelectTypeK,
+                    modifier = Modifier.weight(1f)
+                )
+                KvTypeDropdownField(
+                    label = "Type V",
+                    selectedType = kvTypeV,
+                    dropdownTag = "kv_v_dropdown",
+                    optionTagPrefix = "kv_v_option_",
+                    onSelectType = onSelectTypeV,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            val noteText = if (kvTypeV != KvCacheType.F16.id) {
+                "Type V quantizado ($kvTypeV) mantém FA ativo. Q6_K não é suportado no cache KV."
+            } else {
+                "Q8/Q5/Q4 reduzem uso de RAM. Q6_K não é suportado no llama.cpp."
+            }
+            Text(
+                text = noteText,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun KvTypeDropdownField(
+    label: String,
+    selectedType: String,
+    dropdownTag: String,
+    optionTagPrefix: String,
+    onSelectType: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var expanded by remember { mutableStateOf(false) }
+
+    Box(modifier = modifier) {
+        Surface(
+            onClick = { expanded = true },
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag(dropdownTag)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = selectedType,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                    contentDescription = "Selecionar $label",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false }
+        ) {
+            KvCacheType.entries.forEach { kvType ->
+                val isSelected = kvType.id == selectedType
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = kvType.label,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                        )
+                    },
+                    trailingIcon = if (isSelected) {
+                        {
+                            Icon(
+                                imageVector = Icons.Filled.Check,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    } else null,
+                    onClick = {
+                        onSelectType(kvType.id)
+                        expanded = false
+                    },
+                    modifier = Modifier.testTag("$optionTagPrefix${kvType.id.lowercase(Locale.US)}")
+                )
             }
         }
     }

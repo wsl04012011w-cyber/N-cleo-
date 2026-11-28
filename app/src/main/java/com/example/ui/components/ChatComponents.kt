@@ -663,9 +663,9 @@ fun AtomicMessageItem(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         val progressLabel = if (promptProgress.totalTokens > 0) {
-                            "Processando prompt • ${promptProgress.percent}% (${promptProgress.processedTokens}/${promptProgress.totalTokens} tok)"
+                            "${promptProgress.phaseLabel} • ${promptProgress.percent}% (${promptProgress.processedTokens}/${promptProgress.totalTokens} tok)"
                         } else {
-                            "Processando prompt..."
+                            "${promptProgress.phaseLabel}..."
                         }
                         Text(
                             text = progressLabel,

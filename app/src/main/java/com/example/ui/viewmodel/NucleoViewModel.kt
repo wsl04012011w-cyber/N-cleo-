@@ -446,7 +446,8 @@ class NucleoViewModel(
                     if (chunk.isPrefill) {
                         _promptProgress.value = PromptProcessingProgress(
                             processedTokens = chunk.prefillProcessedTokens,
-                            totalTokens = chunk.prefillTotalTokens
+                            totalTokens = chunk.prefillTotalTokens,
+                            phaseLabel = chunk.prefillPhaseLabel
                         )
                         return@collect
                     }
@@ -660,6 +661,36 @@ class NucleoViewModel(
 
     fun setDefaultMaxTokens(maxTokens: Int) {
         viewModelScope.launch { repository.setDefaultMaxTokens(maxTokens) }
+    }
+
+    fun setEngineRuntimeSettings(
+        kvCacheTypeK: String,
+        kvCacheTypeV: String,
+        flashAttentionMode: String,
+        useJinjaTemplate: Boolean
+    ) {
+        val prev = preferences.value
+        val contextChanged = prev.kvCacheTypeK != kvCacheTypeK ||
+            prev.kvCacheTypeV != kvCacheTypeV ||
+            prev.flashAttentionMode != flashAttentionMode
+        viewModelScope.launch {
+            repository.setEngineRuntimeSettings(
+                kvCacheTypeK = kvCacheTypeK,
+                kvCacheTypeV = kvCacheTypeV,
+                flashAttentionMode = flashAttentionMode,
+                useJinjaTemplate = useJinjaTemplate
+            )
+            if (contextChanged && !_isGenerating.value) {
+                val active = repository.getActiveModelSlot()
+                if (active != null) {
+                    preloadJob?.cancel()
+                    repository.cancelModelPreload()
+                    preloadJob = launch {
+                        repository.preloadModelSlot(active.id)
+                    }
+                }
+            }
+        }
     }
 
     fun clearAllConversations() {

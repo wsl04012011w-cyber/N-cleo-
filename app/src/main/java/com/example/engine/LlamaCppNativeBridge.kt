@@ -33,8 +33,13 @@ object LlamaCppNativeBridge {
 
     external fun nativeLoadModel(
         modelPath: String,
-        nCtxRequested: Int
+        nCtxRequested: Int,
+        kvTypeK: String,
+        kvTypeV: String,
+        flashAttnMode: String
     ): Boolean
+
+    external fun nativeGetContextSize(): Int
 
     external fun nativeUnloadModel()
 
@@ -49,6 +54,7 @@ object LlamaCppNativeBridge {
         repeatPenalty: Float,
         maxTokens: Int,
         thinkingMode: String,
+        useJinja: Boolean,
         callback: TokenCallback
     ): Int
 

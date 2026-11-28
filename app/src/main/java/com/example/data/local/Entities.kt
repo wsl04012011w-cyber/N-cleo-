@@ -58,7 +58,7 @@ data class ConversationEntity(
     val topP: Float = 0.9f,
     val topK: Int = 40,
     val repeatPenalty: Float = 1.1f,
-    val maxTokens: Int = 1024,
+    val maxTokens: Int = 4096,
     val isPinned: Boolean = false,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()

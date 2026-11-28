@@ -15,7 +15,11 @@ private val Context.dataStore by preferencesDataStore(name = "nucleo_preferences
 data class UserPreferences(
     val themeMode: AppThemeMode = AppThemeMode.DARK,
     val showTokenTelemetry: Boolean = true,
-    val defaultMaxTokens: Int = 1024
+    val defaultMaxTokens: Int = 4096,
+    val kvCacheTypeK: String = "F16",
+    val kvCacheTypeV: String = "F16",
+    val flashAttentionMode: String = "AUTO",
+    val useJinjaTemplate: Boolean = true
 )
 
 class UserPreferencesDataStore(private val context: Context) {
@@ -24,6 +28,10 @@ class UserPreferencesDataStore(private val context: Context) {
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val SHOW_TOKEN_TELEMETRY = booleanPreferencesKey("show_token_telemetry")
         val DEFAULT_MAX_TOKENS = intPreferencesKey("default_max_tokens")
+        val KV_CACHE_TYPE_K = stringPreferencesKey("kv_cache_type_k")
+        val KV_CACHE_TYPE_V = stringPreferencesKey("kv_cache_type_v")
+        val FLASH_ATTENTION_MODE = stringPreferencesKey("flash_attention_mode")
+        val USE_JINJA_TEMPLATE = booleanPreferencesKey("use_jinja_template")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.dataStore.data.map { prefs ->
@@ -32,7 +40,11 @@ class UserPreferencesDataStore(private val context: Context) {
         UserPreferences(
             themeMode = theme,
             showTokenTelemetry = prefs[Keys.SHOW_TOKEN_TELEMETRY] ?: true,
-            defaultMaxTokens = prefs[Keys.DEFAULT_MAX_TOKENS] ?: 1024
+            defaultMaxTokens = prefs[Keys.DEFAULT_MAX_TOKENS] ?: 4096,
+            kvCacheTypeK = prefs[Keys.KV_CACHE_TYPE_K] ?: "F16",
+            kvCacheTypeV = prefs[Keys.KV_CACHE_TYPE_V] ?: "F16",
+            flashAttentionMode = prefs[Keys.FLASH_ATTENTION_MODE] ?: "AUTO",
+            useJinjaTemplate = prefs[Keys.USE_JINJA_TEMPLATE] ?: true
         )
     }
 
@@ -45,6 +57,20 @@ class UserPreferencesDataStore(private val context: Context) {
     }
 
     suspend fun setDefaultMaxTokens(maxTokens: Int) {
-        context.dataStore.edit { it[Keys.DEFAULT_MAX_TOKENS] = maxTokens.coerceIn(256, 4096) }
+        context.dataStore.edit { it[Keys.DEFAULT_MAX_TOKENS] = maxTokens.coerceIn(256, 8192) }
+    }
+
+    suspend fun setEngineRuntimeSettings(
+        kvCacheTypeK: String,
+        kvCacheTypeV: String,
+        flashAttentionMode: String,
+        useJinjaTemplate: Boolean
+    ) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.KV_CACHE_TYPE_K] = kvCacheTypeK
+            prefs[Keys.KV_CACHE_TYPE_V] = kvCacheTypeV
+            prefs[Keys.FLASH_ATTENTION_MODE] = flashAttentionMode
+            prefs[Keys.USE_JINJA_TEMPLATE] = useJinjaTemplate
+        }
     }
 }
