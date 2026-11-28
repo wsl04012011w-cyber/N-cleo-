@@ -7,6 +7,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -57,6 +58,8 @@ import com.example.ui.components.AtomicDrawerContent
 import com.example.ui.components.AtomicEmptyState
 import com.example.ui.components.AtomicMessageItem
 import com.example.ui.components.AtomicTopBar
+import com.example.ui.components.ContextAdaptationBanner
+import com.example.ui.components.EngineReloadNoticeBanner
 import com.example.ui.components.ModelSelectorBottomSheet
 import com.example.ui.components.QuickPlusActionsSheet
 import com.example.ui.components.SilverShimmerLoadingText
@@ -86,6 +89,9 @@ fun ChatScreen(
     val thinkingCapability by viewModel.thinkingCapability.collectAsStateWithLifecycle()
     val selectedThinkingMode by viewModel.selectedThinkingMode.collectAsStateWithLifecycle()
     val promptProgress by viewModel.promptProgress.collectAsStateWithLifecycle()
+    val visionReady by viewModel.visionReady.collectAsStateWithLifecycle()
+    val contextAdaptationNotice by viewModel.contextAdaptationNotice.collectAsStateWithLifecycle()
+    val pendingEngineReload by viewModel.pendingEngineReload.collectAsStateWithLifecycle()
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
 
     var showModelSheet by remember { mutableStateOf(false) }
@@ -181,6 +187,13 @@ fun ChatScreen(
                         onNewChat = { viewModel.startNewChat() }
                     )
 
+                    AnimatedVisibility(visible = pendingEngineReload && !isGenerating) {
+                        EngineReloadNoticeBanner(
+                            onReload = viewModel::reloadActiveModel,
+                            onDismiss = viewModel::dismissPendingEngineReload
+                        )
+                    }
+
                     if (messages.isEmpty()) {
                         AtomicEmptyState(
                             activeAssistantName = currentAssistantName,
@@ -234,6 +247,12 @@ fun ChatScreen(
                             ) {
                                 SilverShimmerLoadingText(text = "Carregando modelo...")
                             }
+                        }
+                    }
+
+                    AnimatedVisibility(visible = contextAdaptationNotice != null) {
+                        contextAdaptationNotice?.let { notice ->
+                            ContextAdaptationBanner(notice = notice)
                         }
                     }
 
@@ -341,9 +360,19 @@ fun ChatScreen(
     }
 
     if (showPlusSheet) {
+        val hasMmprojConfigured = readyModel != null &&
+            !readyModel.mmprojFilePath.isNullOrBlank() &&
+            visionReady
+        val canConfigureVision = readyModel != null && (
+            readyModel.supportsVision ||
+                readyModel.mmprojUrl.isNotBlank() ||
+                readyModel.id.startsWith("imported-") ||
+                readyModel.id.startsWith("custom-")
+            )
         QuickPlusActionsSheet(
             activeModelName = readyModel?.displayName ?: "Nenhum modelo",
-            activeModelSupportsVision = readyModel?.supportsVision == true,
+            activeModelSupportsVision = canConfigureVision,
+            activeModelVisionReady = hasMmprojConfigured,
             onPickFile = {
                 filePickerLauncher.launch(arrayOf("*/*"))
             },
@@ -352,6 +381,7 @@ fun ChatScreen(
                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                 )
             },
+            onConfigureVision = onNavigateToModels,
             onDismiss = { showPlusSheet = false }
         )
     }

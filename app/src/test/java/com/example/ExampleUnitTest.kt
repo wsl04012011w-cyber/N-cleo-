@@ -1,8 +1,14 @@
 package com.example
 
+import com.example.data.local.MessageEntity
+import com.example.data.local.MessageRole
+import com.example.engine.CONTEXT_SIZE_STEPS
 import com.example.engine.EngineRuntimeConfig
 import com.example.engine.FlashAttentionMode
 import com.example.engine.KvCacheType
+import com.example.engine.compressHistoryDeterministically
+import com.example.engine.estimateRamCeilingContext
+import com.example.engine.formatContextTokensLabel
 import com.example.engine.splitTextIntoChunks
 import com.example.ui.components.MarkdownBlock
 import com.example.ui.components.parseMarkdownBlocks
@@ -70,13 +76,73 @@ class ExampleUnitTest {
   }
 
   @Test
-  fun engineRuntimeConfig_hasExpectedDefaultsAndSupportedKvTypes() {
+  fun engineRuntimeConfig_hasExpectedDefaultsAnd128KContextRange() {
     val defaults = EngineRuntimeConfig()
     assertEquals("F16", defaults.kvCacheTypeK)
     assertEquals("F16", defaults.kvCacheTypeV)
     assertEquals("AUTO", defaults.flashAttentionMode)
     assertTrue(defaults.useJinjaTemplate)
+    assertEquals(8192, defaults.contextLength)
+    assertEquals(131072, CONTEXT_SIZE_STEPS.last())
+    assertEquals("8K", formatContextTokensLabel(8192))
+    assertEquals("128K", formatContextTokensLabel(131072))
     assertEquals(listOf("F16", "Q8_0", "Q5_1", "Q5_0", "Q4_1", "Q4_0"), KvCacheType.entries.map { it.id })
     assertEquals(listOf("AUTO", "ENABLED", "DISABLED"), FlashAttentionMode.entries.map { it.id })
+  }
+
+  @Test
+  fun estimateRamCeilingContext_scalesWithMemoryAndKvQuantization() {
+    val lowRamF16 = estimateRamCeilingContext(
+      availMb = 900L,
+      totalMb = 4096L,
+      modelMb = 1400L,
+      isModelAlreadyMapped = true,
+      kvK = "F16",
+      kvV = "F16",
+      flashAttnMode = "AUTO"
+    )
+    val lowRamQ4 = estimateRamCeilingContext(
+      availMb = 900L,
+      totalMb = 4096L,
+      modelMb = 1400L,
+      isModelAlreadyMapped = true,
+      kvK = "Q4_0",
+      kvV = "Q4_0",
+      flashAttnMode = "AUTO"
+    )
+    assertTrue(lowRamQ4 >= lowRamF16)
+    assertTrue(lowRamF16 in 4096..32768)
+
+    val highRamCeiling = estimateRamCeilingContext(
+      availMb = 6400L,
+      totalMb = 12288L,
+      modelMb = 1600L,
+      isModelAlreadyMapped = true,
+      kvK = "Q8_0",
+      kvV = "Q8_0",
+      flashAttnMode = "ENABLED"
+    )
+    assertEquals(131072, highRamCeiling)
+  }
+
+  @Test
+  fun compressHistoryDeterministically_stripsThinkTagsAndBoundsOutput() {
+    val older = listOf(
+      MessageEntity(
+        conversationId = "c1",
+        role = MessageRole.USER,
+        content = "Analise meu código Kotlin por favor."
+      ),
+      MessageEntity(
+        conversationId = "c1",
+        role = MessageRole.ASSISTANT,
+        content = "<think>raciocínio interno longo</think>Encontrei dois pontos de melhoria na arquitetura."
+      )
+    )
+    val compressed = compressHistoryDeterministically(older, maxChars = 400)
+    assertTrue(compressed.contains("Usuário:"))
+    assertTrue(compressed.contains("Assistente:"))
+    assertFalse(compressed.contains("raciocínio interno longo"))
+    assertTrue(compressed.length <= 400)
   }
 }

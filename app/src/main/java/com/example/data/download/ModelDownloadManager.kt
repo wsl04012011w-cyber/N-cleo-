@@ -60,28 +60,64 @@ class ModelDownloadManager(context: Context) {
     private val _downloadStates = MutableStateFlow<Map<String, ModelDownloadState>>(emptyMap())
     val downloadStates: StateFlow<Map<String, ModelDownloadState>> = _downloadStates.asStateFlow()
 
+    private val _mmprojDownloadStates = MutableStateFlow<Map<String, ModelDownloadState>>(emptyMap())
+    val mmprojDownloadStates: StateFlow<Map<String, ModelDownloadState>> = _mmprojDownloadStates.asStateFlow()
+
     fun startDownload(
         modelId: String,
         url: String,
         onCompleted: suspend (localPath: String, totalBytes: Long) -> Unit
     ) {
-        if (activeJobs[modelId]?.isActive == true) return
-
         val safeName = modelId.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-        val partFile = File(modelsDir, "$safeName.gguf.part")
-        val finalFile = File(modelsDir, "$safeName.gguf")
+        launchGgufDownload(
+            jobKey = modelId,
+            stateKey = modelId,
+            url = url,
+            fileBaseName = safeName,
+            stateFlow = _downloadStates,
+            onCompleted = onCompleted
+        )
+    }
 
-        NucleoLogger.i("Download", "Iniciando download: modelId=$modelId, url=$url")
+    fun startMmprojDownload(
+        modelId: String,
+        url: String,
+        onCompleted: suspend (localPath: String, totalBytes: Long) -> Unit
+    ) {
+        val safeName = modelId.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        launchGgufDownload(
+            jobKey = "mmproj:$modelId",
+            stateKey = modelId,
+            url = url,
+            fileBaseName = "${safeName}_mmproj",
+            stateFlow = _mmprojDownloadStates,
+            onCompleted = onCompleted
+        )
+    }
 
-        updateState(
-            modelId,
-            ModelDownloadState(
+    private fun launchGgufDownload(
+        jobKey: String,
+        stateKey: String,
+        url: String,
+        fileBaseName: String,
+        stateFlow: MutableStateFlow<Map<String, ModelDownloadState>>,
+        onCompleted: suspend (localPath: String, totalBytes: Long) -> Unit
+    ) {
+        if (activeJobs[jobKey]?.isActive == true) return
+
+        val partFile = File(modelsDir, "$fileBaseName.gguf.part")
+        val finalFile = File(modelsDir, "$fileBaseName.gguf")
+
+        NucleoLogger.i("Download", "Iniciando download: key=$jobKey, url=$url")
+
+        stateFlow.update {
+            it + (stateKey to ModelDownloadState(
                 status = DownloadStatus.DOWNLOADING,
                 bytesDownloaded = 0L,
                 totalBytes = -1L,
                 progress = 0f
-            )
-        )
+            ))
+        }
 
         val job = scope.launch {
             try {
@@ -98,7 +134,7 @@ class ModelDownloadManager(context: Context) {
                     }
                     val body = response.body ?: throw IllegalStateException("Resposta vazia do servidor")
                     val totalBytes = body.contentLength()
-                    NucleoLogger.i("Download", "Resposta HTTP ${response.code} para $modelId, contentLength=$totalBytes")
+                    NucleoLogger.i("Download", "Resposta HTTP ${response.code} para $jobKey, contentLength=$totalBytes")
                     val buffer = ByteArray(32 * 1024)
                     var downloaded = 0L
                     var lastEmitTime = System.currentTimeMillis()
@@ -122,16 +158,15 @@ class ModelDownloadManager(context: Context) {
                                     } else {
                                         -1f
                                     }
-                                    updateState(
-                                        modelId,
-                                        ModelDownloadState(
+                                    stateFlow.update {
+                                        it + (stateKey to ModelDownloadState(
                                             status = DownloadStatus.DOWNLOADING,
                                             bytesDownloaded = downloaded,
                                             totalBytes = totalBytes,
                                             progress = progress,
                                             speedBytesPerSec = speed
-                                        )
-                                    )
+                                        ))
+                                    }
                                     lastEmitTime = now
                                     bytesSinceLastEmit = 0L
                                 }
@@ -154,38 +189,36 @@ class ModelDownloadManager(context: Context) {
                     }
 
                     val finalSize = finalFile.length()
-                    NucleoLogger.i("Download", "Download concluído: $modelId -> ${finalFile.absolutePath} ($finalSize bytes)")
+                    NucleoLogger.i("Download", "Download concluído: $jobKey -> ${finalFile.absolutePath} ($finalSize bytes)")
                     onCompleted(finalFile.absolutePath, finalSize)
-                    updateState(
-                        modelId,
-                        ModelDownloadState(
+                    stateFlow.update {
+                        it + (stateKey to ModelDownloadState(
                             status = DownloadStatus.COMPLETED,
                             bytesDownloaded = finalSize,
                             totalBytes = finalSize,
                             progress = 1f
-                        )
-                    )
+                        ))
+                    }
                 }
             } catch (_: CancellationException) {
                 if (partFile.exists()) partFile.delete()
-                NucleoLogger.i("Download", "Download cancelado: $modelId")
-                removeState(modelId)
+                NucleoLogger.i("Download", "Download cancelado: $jobKey")
+                stateFlow.update { it - stateKey }
             } catch (t: Throwable) {
                 if (partFile.exists()) partFile.delete()
-                NucleoLogger.e("Download", "Erro no download de $modelId", t)
-                updateState(
-                    modelId,
-                    ModelDownloadState(
+                NucleoLogger.e("Download", "Erro no download de $jobKey", t)
+                stateFlow.update {
+                    it + (stateKey to ModelDownloadState(
                         status = DownloadStatus.ERROR,
                         errorMessage = t.message ?: "Erro de rede ao baixar GGUF"
-                    )
-                )
+                    ))
+                }
             } finally {
-                activeJobs.remove(modelId)
+                activeJobs.remove(jobKey)
             }
         }
 
-        activeJobs[modelId] = job
+        activeJobs[jobKey] = job
     }
 
     fun importLocalGguf(
@@ -194,24 +227,61 @@ class ModelDownloadManager(context: Context) {
         onCompleted: suspend (localPath: String, totalBytes: Long) -> Unit,
         onError: suspend (String) -> Unit
     ) {
-        if (activeJobs[modelId]?.isActive == true) return
-
         val safeName = modelId.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-        val partFile = File(modelsDir, "$safeName.gguf.part")
-        val finalFile = File(modelsDir, "$safeName.gguf")
+        launchLocalImport(
+            jobKey = modelId,
+            stateKey = modelId,
+            sourceUri = sourceUri,
+            fileBaseName = safeName,
+            stateFlow = _downloadStates,
+            onCompleted = onCompleted,
+            onError = onError
+        )
+    }
 
-        NucleoLogger.i("ModelImport", "Iniciando importação local: modelId=$modelId, uri=$sourceUri")
+    fun importLocalMmproj(
+        modelId: String,
+        sourceUri: Uri,
+        onCompleted: suspend (localPath: String, totalBytes: Long) -> Unit,
+        onError: suspend (String) -> Unit
+    ) {
+        val safeName = modelId.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        launchLocalImport(
+            jobKey = "mmproj:$modelId",
+            stateKey = modelId,
+            sourceUri = sourceUri,
+            fileBaseName = "${safeName}_mmproj",
+            stateFlow = _mmprojDownloadStates,
+            onCompleted = onCompleted,
+            onError = onError
+        )
+    }
+
+    private fun launchLocalImport(
+        jobKey: String,
+        stateKey: String,
+        sourceUri: Uri,
+        fileBaseName: String,
+        stateFlow: MutableStateFlow<Map<String, ModelDownloadState>>,
+        onCompleted: suspend (localPath: String, totalBytes: Long) -> Unit,
+        onError: suspend (String) -> Unit
+    ) {
+        if (activeJobs[jobKey]?.isActive == true) return
+
+        val partFile = File(modelsDir, "$fileBaseName.gguf.part")
+        val finalFile = File(modelsDir, "$fileBaseName.gguf")
+
+        NucleoLogger.i("ModelImport", "Iniciando importação local: key=$jobKey, uri=$sourceUri")
 
         val totalBytes = queryUriSize(sourceUri)
-        updateState(
-            modelId,
-            ModelDownloadState(
+        stateFlow.update {
+            it + (stateKey to ModelDownloadState(
                 status = DownloadStatus.DOWNLOADING,
                 bytesDownloaded = 0L,
                 totalBytes = totalBytes,
                 progress = if (totalBytes > 0L) 0f else -1f
-            )
-        )
+            ))
+        }
 
         val job = scope.launch {
             try {
@@ -255,16 +325,15 @@ class ModelDownloadManager(context: Context) {
                                 } else {
                                     -1f
                                 }
-                                updateState(
-                                    modelId,
-                                    ModelDownloadState(
+                                stateFlow.update {
+                                    it + (stateKey to ModelDownloadState(
                                         status = DownloadStatus.DOWNLOADING,
                                         bytesDownloaded = copied,
                                         totalBytes = totalBytes,
                                         progress = progress,
                                         speedBytesPerSec = speed
-                                    )
-                                )
+                                    ))
+                                }
                                 lastEmitTime = now
                                 bytesSinceLastEmit = 0L
                             }
@@ -283,44 +352,54 @@ class ModelDownloadManager(context: Context) {
                 }
 
                 val finalSize = finalFile.length()
-                NucleoLogger.i("ModelImport", "Importação concluída: $modelId -> ${finalFile.absolutePath} ($finalSize bytes)")
+                NucleoLogger.i("ModelImport", "Importação concluída: $jobKey -> ${finalFile.absolutePath} ($finalSize bytes)")
                 onCompleted(finalFile.absolutePath, finalSize)
-                updateState(
-                    modelId,
-                    ModelDownloadState(
+                stateFlow.update {
+                    it + (stateKey to ModelDownloadState(
                         status = DownloadStatus.COMPLETED,
                         bytesDownloaded = finalSize,
                         totalBytes = finalSize,
                         progress = 1f
-                    )
-                )
+                    ))
+                }
             } catch (_: CancellationException) {
                 if (partFile.exists()) partFile.delete()
-                NucleoLogger.i("ModelImport", "Importação cancelada: $modelId")
-                removeState(modelId)
+                NucleoLogger.i("ModelImport", "Importação cancelada: $jobKey")
+                stateFlow.update { it - stateKey }
             } catch (t: Throwable) {
                 if (partFile.exists()) partFile.delete()
                 val msg = t.message ?: "Erro ao importar arquivo GGUF"
-                NucleoLogger.e("ModelImport", "Falha na importação de $modelId", t)
-                removeState(modelId)
+                NucleoLogger.e("ModelImport", "Falha na importação de $jobKey", t)
+                stateFlow.update { it - stateKey }
                 onError(msg)
             } finally {
-                activeJobs.remove(modelId)
+                activeJobs.remove(jobKey)
             }
         }
 
-        activeJobs[modelId] = job
+        activeJobs[jobKey] = job
     }
 
     fun cancelDownload(modelId: String) {
         activeJobs.remove(modelId)?.cancel()
         val safeName = modelId.replace(Regex("[^a-zA-Z0-9._-]"), "_")
         File(modelsDir, "$safeName.gguf.part").delete()
-        removeState(modelId)
+        _downloadStates.update { it - modelId }
+    }
+
+    fun cancelMmprojDownload(modelId: String) {
+        activeJobs.remove("mmproj:$modelId")?.cancel()
+        val safeName = modelId.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        File(modelsDir, "${safeName}_mmproj.gguf.part").delete()
+        _mmprojDownloadStates.update { it - modelId }
     }
 
     fun clearDownloadState(modelId: String) {
-        removeState(modelId)
+        _downloadStates.update { it - modelId }
+    }
+
+    fun clearMmprojState(modelId: String) {
+        _mmprojDownloadStates.update { it - modelId }
     }
 
     fun deleteLocalFile(localFilePath: String?) {
@@ -355,13 +434,5 @@ class ModelDownloadManager(context: Context) {
                     magic[3] == 'F'.code.toByte()
             }
         }.getOrDefault(false)
-    }
-
-    private fun updateState(modelId: String, state: ModelDownloadState) {
-        _downloadStates.update { current -> current + (modelId to state) }
-    }
-
-    private fun removeState(modelId: String) {
-        _downloadStates.update { current -> current - modelId }
     }
 }

@@ -129,7 +129,7 @@ fun SettingsScreen(
                         SettingsLinkRow(
                             icon = Icons.Filled.Tune,
                             title = "Ajustes de inferência",
-                            subtitle = "Temperatura, repetição, Top-P, Top-K e prompt ativo",
+                            subtitle = "Temperatura, contexto até 128K, KV cache e prompt",
                             onClick = onOpenInferenceSettings
                         )
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)

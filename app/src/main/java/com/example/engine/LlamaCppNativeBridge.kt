@@ -33,11 +33,14 @@ object LlamaCppNativeBridge {
 
     external fun nativeLoadModel(
         modelPath: String,
+        mmprojPath: String,
         nCtxRequested: Int,
         kvTypeK: String,
         kvTypeV: String,
         flashAttnMode: String
     ): Boolean
+
+    external fun nativeIsVisionReady(): Boolean
 
     external fun nativeGetContextSize(): Int
 
@@ -55,6 +58,9 @@ object LlamaCppNativeBridge {
         maxTokens: Int,
         thinkingMode: String,
         useJinja: Boolean,
+        imageRgbs: Array<ByteArray>,
+        imageWidths: IntArray,
+        imageHeights: IntArray,
         callback: TokenCallback
     ): Int
 

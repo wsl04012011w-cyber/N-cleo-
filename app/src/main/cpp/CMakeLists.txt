@@ -45,6 +45,7 @@ set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
 set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
 set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_COMMON ON CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_MTMD ON CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
@@ -66,7 +67,12 @@ elseif(TARGET llama-common)
     set(NUCLEO_COMMON_TARGET llama-common)
 endif()
 
-message(STATUS "[NucleoCMake] CMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} | C_FLAGS_DEBUG=${CMAKE_C_FLAGS_DEBUG} | CXX_FLAGS_DEBUG=${CMAKE_CXX_FLAGS_DEBUG} | GGML_CPU_ARM_ARCH=${GGML_CPU_ARM_ARCH} | GGML_CPU_KLEIDIAI=${GGML_CPU_KLEIDIAI} | COMMON=${NUCLEO_COMMON_TARGET}")
+set(NUCLEO_MTMD_TARGET "")
+if(TARGET mtmd AND EXISTS "${LLAMA_CPP_DIR}/tools/mtmd/mtmd.h")
+    set(NUCLEO_MTMD_TARGET mtmd)
+endif()
+
+message(STATUS "[NucleoCMake] CMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} | C_FLAGS_DEBUG=${CMAKE_C_FLAGS_DEBUG} | CXX_FLAGS_DEBUG=${CMAKE_CXX_FLAGS_DEBUG} | GGML_CPU_ARM_ARCH=${GGML_CPU_ARM_ARCH} | GGML_CPU_KLEIDIAI=${GGML_CPU_KLEIDIAI} | COMMON=${NUCLEO_COMMON_TARGET} | MTMD=${NUCLEO_MTMD_TARGET}")
 if(TARGET ggml-cpu)
     get_target_property(_ggml_cpu_opts ggml-cpu COMPILE_OPTIONS)
     message(STATUS "[NucleoCMake] ggml-cpu COMPILE_OPTIONS=${_ggml_cpu_opts}")
@@ -82,6 +88,13 @@ if(NUCLEO_COMMON_TARGET AND EXISTS "${LLAMA_CPP_DIR}/common/chat.h")
         "${LLAMA_CPP_DIR}/vendor"
     )
     target_compile_definitions(nucleo_llama PRIVATE NUCLEO_HAS_LLAMA_COMMON=1)
+endif()
+
+if(NUCLEO_MTMD_TARGET)
+    target_include_directories(nucleo_llama PRIVATE
+        "${LLAMA_CPP_DIR}/tools/mtmd"
+    )
+    target_compile_definitions(nucleo_llama PRIVATE NUCLEO_HAS_MTMD=1)
 endif()
 
 target_compile_options(nucleo_llama PRIVATE
@@ -102,6 +115,7 @@ find_library(LOG_LIB log)
 find_library(ANDROID_LIB android)
 
 target_link_libraries(nucleo_llama PRIVATE
+    ${NUCLEO_MTMD_TARGET}
     llama
     ${NUCLEO_COMMON_TARGET}
     ggml

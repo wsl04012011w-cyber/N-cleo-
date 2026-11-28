@@ -38,13 +38,16 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -112,9 +115,12 @@ fun ModelsScreen(
     val models by viewModel.filteredModelSlots.collectAsStateWithLifecycle()
     val searchQuery by viewModel.modelSearchQuery.collectAsStateWithLifecycle()
     val downloadStates by viewModel.downloadStates.collectAsStateWithLifecycle()
+    val mmprojDownloadStates by viewModel.mmprojDownloadStates.collectAsStateWithLifecycle()
 
     var showAddSourceSheet by remember { mutableStateOf(false) }
     var showAddCustomDialog by remember { mutableStateOf(false) }
+    var pendingMmprojSlotId by remember { mutableStateOf<String?>(null) }
+    var mmprojLinkDialogSlot by remember { mutableStateOf<ModelSlotEntity?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val clipboardManager = LocalClipboardManager.current
@@ -129,6 +135,22 @@ fun ModelsScreen(
                 sourceUri = uri,
                 fileName = fileName,
                 sizeBytes = sizeBytes,
+                onError = { err ->
+                    scope.launch { snackbarHostState.showSnackbar(err) }
+                }
+            )
+        }
+    }
+
+    val importMmprojLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        val targetSlotId = pendingMmprojSlotId
+        pendingMmprojSlotId = null
+        if (uri != null && targetSlotId != null) {
+            viewModel.importLocalMmproj(
+                slotId = targetSlotId,
+                sourceUri = uri,
                 onError = { err ->
                     scope.launch { snackbarHostState.showSnackbar(err) }
                 }
@@ -268,10 +290,21 @@ fun ModelsScreen(
                             AtomicModelCard(
                                 slot = slot,
                                 downloadState = downloadStates[slot.id],
+                                mmprojDownloadState = mmprojDownloadStates[slot.id],
                                 onStartChat = { onStartChatWithSlot(slot.id) },
                                 onDownload = { viewModel.startModelDownload(slot.id) },
                                 onCancelDownload = { viewModel.cancelModelDownload(slot.id) },
                                 onUninstall = { viewModel.uninstallModelSlot(slot.id) },
+                                onDownloadMmproj = if (slot.mmprojUrl.isNotBlank()) {
+                                    { viewModel.downloadMmproj(slot.id) }
+                                } else null,
+                                onCancelMmprojDownload = { viewModel.cancelMmprojDownload(slot.id) },
+                                onImportLocalMmproj = {
+                                    pendingMmprojSlotId = slot.id
+                                    importMmprojLauncher.launch(arrayOf("*/*"))
+                                },
+                                onLinkMmproj = { mmprojLinkDialogSlot = slot },
+                                onRemoveMmproj = { viewModel.removeMmproj(slot.id) },
                                 onCopyLink = { url ->
                                     clipboardManager.setText(AnnotatedString(url))
                                     scope.launch { snackbarHostState.showSnackbar("Link GGUF copiado") }
@@ -299,10 +332,16 @@ fun ModelsScreen(
                             AtomicModelCard(
                                 slot = slot,
                                 downloadState = downloadStates[slot.id],
+                                mmprojDownloadState = mmprojDownloadStates[slot.id],
                                 onStartChat = { onStartChatWithSlot(slot.id) },
                                 onDownload = { viewModel.startModelDownload(slot.id) },
                                 onCancelDownload = { viewModel.cancelModelDownload(slot.id) },
                                 onUninstall = null,
+                                onDownloadMmproj = null,
+                                onCancelMmprojDownload = {},
+                                onImportLocalMmproj = {},
+                                onLinkMmproj = {},
+                                onRemoveMmproj = {},
                                 onCopyLink = { url ->
                                     clipboardManager.setText(AnnotatedString(url))
                                     scope.launch { snackbarHostState.showSnackbar("Link GGUF copiado") }
@@ -344,6 +383,18 @@ fun ModelsScreen(
             }
         )
     }
+
+    mmprojLinkDialogSlot?.let { targetSlot ->
+        MmprojLinkDialog(
+            modelName = targetSlot.displayName,
+            initialUrl = targetSlot.mmprojUrl,
+            onDismiss = { mmprojLinkDialogSlot = null },
+            onConfirm = { url ->
+                viewModel.downloadMmproj(targetSlot.id, url)
+                mmprojLinkDialogSlot = null
+            }
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -351,10 +402,16 @@ fun ModelsScreen(
 private fun AtomicModelCard(
     slot: ModelSlotEntity,
     downloadState: ModelDownloadState?,
+    mmprojDownloadState: ModelDownloadState?,
     onStartChat: () -> Unit,
     onDownload: () -> Unit,
     onCancelDownload: () -> Unit,
     onUninstall: (() -> Unit)?,
+    onDownloadMmproj: (() -> Unit)?,
+    onCancelMmprojDownload: () -> Unit,
+    onImportLocalMmproj: () -> Unit,
+    onLinkMmproj: () -> Unit,
+    onRemoveMmproj: () -> Unit,
     onCopyLink: (String) -> Unit,
     onOpenLink: (String) -> Unit
 ) {
@@ -603,6 +660,202 @@ private fun AtomicModelCard(
                         color = TagRed,
                         modifier = Modifier.padding(start = 34.dp)
                     )
+                }
+            }
+
+            if (slot.isInstalled && !slot.localFilePath.isNullOrBlank()) {
+                val hasMmproj = !slot.mmprojFilePath.isNullOrBlank()
+                val isMmprojDownloading = mmprojDownloadState?.status == DownloadStatus.DOWNLOADING
+                val isMmprojError = mmprojDownloadState?.status == DownloadStatus.ERROR
+
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 34.dp, top = 12.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Image,
+                                    contentDescription = null,
+                                    tint = if (hasMmproj) TagGreenFg else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "Visão (mmproj)",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (hasMmproj) TagGreenBg else MaterialTheme.colorScheme.surfaceContainerHigh
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    if (hasMmproj) {
+                                        Icon(
+                                            imageVector = Icons.Filled.CheckCircle,
+                                            contentDescription = null,
+                                            tint = TagGreenFg,
+                                            modifier = Modifier.size(12.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = when {
+                                            isMmprojDownloading -> "Baixando..."
+                                            hasMmproj -> "Pronto"
+                                            else -> "Sem mmproj"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (hasMmproj) TagGreenFg else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+
+                        if (isMmprojDownloading && mmprojDownloadState != null) {
+                            if (mmprojDownloadState.progress >= 0f) {
+                                LinearProgressIndicator(
+                                    progress = { mmprojDownloadState.progress },
+                                    color = MaterialTheme.colorScheme.primary,
+                                    trackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    strokeCap = StrokeCap.Round,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(5.dp)
+                                        .clip(RoundedCornerShape(3.dp))
+                                )
+                            } else {
+                                LinearProgressIndicator(
+                                    color = MaterialTheme.colorScheme.primary,
+                                    trackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    strokeCap = StrokeCap.Round,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(5.dp)
+                                        .clip(RoundedCornerShape(3.dp))
+                                )
+                            }
+                        }
+
+                        if (isMmprojError && mmprojDownloadState?.errorMessage != null) {
+                            Text(
+                                text = mmprojDownloadState.errorMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TagRed
+                            )
+                        }
+
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            when {
+                                isMmprojDownloading -> {
+                                    OutlinedButton(
+                                        onClick = onCancelMmprojDownload,
+                                        shape = RoundedCornerShape(50),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("cancel_mmproj_${slot.id}")
+                                    ) {
+                                        Text("Cancelar", style = MaterialTheme.typography.labelMedium)
+                                    }
+                                }
+
+                                hasMmproj -> {
+                                    OutlinedButton(
+                                        onClick = onImportLocalMmproj,
+                                        shape = RoundedCornerShape(50),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("import_mmproj_${slot.id}")
+                                    ) {
+                                        Text("Trocar .gguf", style = MaterialTheme.typography.labelMedium)
+                                    }
+                                    OutlinedButton(
+                                        onClick = onRemoveMmproj,
+                                        shape = RoundedCornerShape(50),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("remove_mmproj_${slot.id}")
+                                    ) {
+                                        Text("Remover", color = TagRed, style = MaterialTheme.typography.labelMedium)
+                                    }
+                                }
+
+                                else -> {
+                                    if (onDownloadMmproj != null) {
+                                        Button(
+                                            onClick = onDownloadMmproj,
+                                            shape = RoundedCornerShape(50),
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("download_mmproj_${slot.id}")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Download,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text("Baixar mmproj", style = MaterialTheme.typography.labelMedium)
+                                        }
+                                    }
+                                    OutlinedButton(
+                                        onClick = onImportLocalMmproj,
+                                        shape = RoundedCornerShape(50),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("import_mmproj_${slot.id}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.FolderOpen,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Anexar .gguf", style = MaterialTheme.typography.labelMedium)
+                                    }
+                                    if (onDownloadMmproj == null) {
+                                        OutlinedButton(
+                                            onClick = onLinkMmproj,
+                                            shape = RoundedCornerShape(50),
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("link_mmproj_${slot.id}")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Link,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text("Link", style = MaterialTheme.typography.labelMedium)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -919,6 +1172,51 @@ private fun AddCustomGgufDialog(
             TextButton(
                 enabled = isValid,
                 onClick = { onConfirm(name, url, quant) }
+            ) {
+                Text("Baixar")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancelar")
+            }
+        }
+    )
+}
+
+@Composable
+private fun MmprojLinkDialog(
+    modelName: String,
+    initialUrl: String,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    var url by remember(initialUrl) { mutableStateOf(initialUrl) }
+    val isValid = url.trim().startsWith("https://")
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Projetor mmproj por link") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Cole a URL direta do arquivo mmproj-*.gguf compatível com $modelName.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = url,
+                    onValueChange = { url = it },
+                    label = { Text("URL direta (mmproj .gguf)") },
+                    placeholder = { Text("https://huggingface.co/.../resolve/main/mmproj-BF16.gguf") },
+                    singleLine = true
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = isValid,
+                onClick = { onConfirm(url.trim()) }
             ) {
                 Text("Baixar")
             }

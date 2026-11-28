@@ -54,7 +54,11 @@ class NucleoRepository(
     val engineStatus: StateFlow<EngineState> = inferenceEngine.status
     val engineCapabilities: EngineCapabilities = inferenceEngine.capabilities
     val thinkingCapability: StateFlow<ThinkingCapability> = inferenceEngine.thinkingCapability
+    val visionReady: StateFlow<Boolean> = inferenceEngine.visionReady
     val downloadStates: StateFlow<Map<String, ModelDownloadState>> = modelDownloadManager.downloadStates
+    val mmprojDownloadStates: StateFlow<Map<String, ModelDownloadState>> = modelDownloadManager.mmprojDownloadStates
+
+    fun hasLoadedModel(): Boolean = inferenceEngine.hasLoadedModel()
 
     suspend fun ensureSeeded() = seedMutex.withLock {
         if (assistantDao.count() == 0) {
@@ -67,6 +71,19 @@ class NucleoRepository(
             val legacyLfm = modelSlotDao.getById("slot-lfm-2-700m")
             if (legacyLfm != null && legacyLfm.localFilePath.isNullOrBlank()) {
                 modelSlotDao.deleteById("slot-lfm-2-700m")
+            }
+            val defaults = defaultModelSlots()
+            defaults.forEach { defSlot ->
+                val existing = modelSlotDao.getById(defSlot.id)
+                if (existing == null) {
+                    modelSlotDao.insert(defSlot)
+                } else if (defSlot.mmprojUrl.isNotBlank() && existing.mmprojUrl != defSlot.mmprojUrl) {
+                    modelSlotDao.updateMmprojMetadata(
+                        id = defSlot.id,
+                        mmprojUrl = defSlot.mmprojUrl,
+                        supportsVision = defSlot.supportsVision
+                    )
+                }
             }
         }
     }
@@ -124,7 +141,8 @@ class NucleoRepository(
                 kvCacheTypeK = prefs.kvCacheTypeK,
                 kvCacheTypeV = prefs.kvCacheTypeV,
                 flashAttentionMode = prefs.flashAttentionMode,
-                useJinjaTemplate = prefs.useJinjaTemplate
+                useJinjaTemplate = prefs.useJinjaTemplate,
+                contextLength = prefs.contextLength
             )
         )
     }
@@ -147,6 +165,73 @@ class NucleoRepository(
             )
             modelSlotDao.clearActive()
             modelSlotDao.markActive(slot.id)
+            if (slot.mmprojUrl.isNotBlank() && slot.mmprojFilePath.isNullOrBlank()) {
+                downloadMmproj(slot.id, slot.mmprojUrl)
+            }
+        }
+    }
+
+    suspend fun downloadMmproj(slotId: String, customUrl: String? = null) {
+        val slot = modelSlotDao.getById(slotId) ?: return
+        val resolvedUrl = (customUrl?.trim()?.takeIf { it.isNotBlank() } ?: slot.mmprojUrl).trim()
+        if (resolvedUrl.isBlank()) return
+        if (customUrl != null && customUrl.trim() != slot.mmprojUrl) {
+            modelSlotDao.updateMmprojMetadata(slot.id, resolvedUrl, true)
+        }
+        modelDownloadManager.startMmprojDownload(
+            modelId = slot.id,
+            url = resolvedUrl
+        ) { localPath, _ ->
+            modelSlotDao.updateMmprojPath(
+                id = slot.id,
+                mmprojFilePath = localPath,
+                supportsVision = true
+            )
+            val updated = modelSlotDao.getById(slot.id)
+            if (updated?.isActive == true && updated.isInstalled) {
+                preloadModelSlot(slot.id)
+            }
+        }
+    }
+
+    fun importLocalMmproj(
+        slotId: String,
+        sourceUri: Uri,
+        onError: (String) -> Unit
+    ) {
+        modelDownloadManager.importLocalMmproj(
+            modelId = slotId,
+            sourceUri = sourceUri,
+            onCompleted = { localPath, _ ->
+                modelSlotDao.updateMmprojPath(
+                    id = slotId,
+                    mmprojFilePath = localPath,
+                    supportsVision = true
+                )
+                val updated = modelSlotDao.getById(slotId)
+                if (updated?.isActive == true && updated.isInstalled) {
+                    preloadModelSlot(slotId)
+                }
+            },
+            onError = { err -> onError(err) }
+        )
+    }
+
+    fun cancelMmprojDownload(slotId: String) {
+        modelDownloadManager.cancelMmprojDownload(slotId)
+    }
+
+    suspend fun removeMmproj(slotId: String) {
+        val current = modelSlotDao.getById(slotId) ?: return
+        modelDownloadManager.deleteLocalFile(current.mmprojFilePath)
+        modelDownloadManager.clearMmprojState(slotId)
+        modelSlotDao.updateMmprojPath(
+            id = slotId,
+            mmprojFilePath = null,
+            supportsVision = current.supportsVision
+        )
+        if (current.isActive && current.isInstalled) {
+            preloadModelSlot(slotId)
         }
     }
 
@@ -269,7 +354,9 @@ class NucleoRepository(
         val current = modelSlotDao.getById(slotId) ?: return
         NucleoLogger.i("Models", "Removendo modelo: $slotId (${current.localFilePath})")
         modelDownloadManager.deleteLocalFile(current.localFilePath)
+        modelDownloadManager.deleteLocalFile(current.mmprojFilePath)
         modelDownloadManager.clearDownloadState(slotId)
+        modelDownloadManager.clearMmprojState(slotId)
         if (slotId.startsWith("imported-") || slotId.startsWith("custom-")) {
             modelSlotDao.deleteById(slotId)
         } else {
@@ -278,6 +365,11 @@ class NucleoRepository(
                 installed = false,
                 localFilePath = null,
                 downloadedBytes = 0L
+            )
+            modelSlotDao.updateMmprojPath(
+                id = slotId,
+                mmprojFilePath = null,
+                supportsVision = current.supportsVision
             )
         }
         if (current.isActive) {
@@ -459,7 +551,8 @@ class NucleoRepository(
                 kvCacheTypeK = prefs.kvCacheTypeK,
                 kvCacheTypeV = prefs.kvCacheTypeV,
                 flashAttentionMode = prefs.flashAttentionMode,
-                useJinjaTemplate = prefs.useJinjaTemplate
+                useJinjaTemplate = prefs.useJinjaTemplate,
+                contextLength = prefs.contextLength
             )
         )
         return inferenceEngine.generateStream(request)
@@ -477,12 +570,14 @@ class NucleoRepository(
         kvCacheTypeK: String,
         kvCacheTypeV: String,
         flashAttentionMode: String,
-        useJinjaTemplate: Boolean
+        useJinjaTemplate: Boolean,
+        contextLength: Int
     ) = preferencesDataStore.setEngineRuntimeSettings(
         kvCacheTypeK = kvCacheTypeK,
         kvCacheTypeV = kvCacheTypeV,
         flashAttentionMode = flashAttentionMode,
-        useJinjaTemplate = useJinjaTemplate
+        useJinjaTemplate = useJinjaTemplate,
+        contextLength = contextLength
     )
 
     private fun estimateTokens(text: String): Int =
@@ -574,11 +669,31 @@ class NucleoRepository(
             repoSlug = "unsloth/Qwen3.5-0.8B-GGUF",
             isInstalled = false,
             supportsVision = true,
+            mmprojUrl = "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/mmproj-BF16.gguf",
             contextLength = 8192,
             estimatedRamGb = 1.2f,
-            description = "Modelo compacto com bom raciocínio híbrido. Ótimo para diálogos simples e respostas rápidas.",
+            description = "Modelo compacto com raciocínio híbrido e suporte multimodal (visão via mmproj).",
             isActive = false,
             engineState = ModelEngineSlotState.EXTERNAL_ENGINE_REQUIRED
+        ),
+        ModelSlotEntity(
+            id = "slot-qwen-3-5-2b",
+            displayName = "Qwen 3.5 (2B)",
+            family = "Qwen",
+            quantizationLabel = "Q4_K_M",
+            parameterSizeLabel = "2B",
+            sizeLabel = "1.28 GB",
+            tagsCsv = "raciocínio,visão,uso diário",
+            downloadUrl = "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
+            repoSlug = "unsloth/Qwen3.5-2B-GGUF",
+            isInstalled = false,
+            supportsVision = true,
+            mmprojUrl = "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/mmproj-BF16.gguf",
+            contextLength = 32768,
+            estimatedRamGb = 2.1f,
+            description = "Modelo multimodal rápido com visão (mmproj), raciocínio híbrido e janela de contexto estendida.",
+            isActive = false,
+            engineState = ModelEngineSlotState.STRUCTURAL_READY
         ),
         ModelSlotEntity(
             id = "slot-gemma-3-1b",

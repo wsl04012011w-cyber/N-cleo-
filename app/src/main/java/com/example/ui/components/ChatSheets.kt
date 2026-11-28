@@ -353,8 +353,10 @@ fun ModelSelectorBottomSheet(
 fun QuickPlusActionsSheet(
     activeModelName: String,
     activeModelSupportsVision: Boolean,
+    activeModelVisionReady: Boolean,
     onPickFile: () -> Unit,
     onPickImage: () -> Unit,
+    onConfigureVision: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -436,20 +438,23 @@ fun QuickPlusActionsSheet(
                 }
             }
 
+            val canTapImageRow = activeModelVisionReady || activeModelSupportsVision
             Surface(
                 onClick = {
-                    if (activeModelSupportsVision) {
-                        onDismiss()
+                    onDismiss()
+                    if (activeModelVisionReady) {
                         onPickImage()
+                    } else if (activeModelSupportsVision) {
+                        onConfigureVision()
                     }
                 },
-                enabled = activeModelSupportsVision,
+                enabled = canTapImageRow,
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 64.dp)
-                    .alpha(if (activeModelSupportsVision) 1f else 0.48f)
+                    .alpha(if (canTapImageRow) 1f else 0.48f)
                     .testTag("plus_upload_image_button")
             ) {
                 Row(
@@ -465,7 +470,8 @@ fun QuickPlusActionsSheet(
                             Icon(
                                 imageVector = Icons.Outlined.Image,
                                 contentDescription = null,
-                                tint = if (activeModelSupportsVision) MaterialTheme.colorScheme.onSurface
+                                tint = if (activeModelVisionReady) MaterialTheme.colorScheme.primary
+                                else if (activeModelSupportsVision) MaterialTheme.colorScheme.onSurface
                                 else MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(20.dp)
                             )
@@ -480,10 +486,10 @@ fun QuickPlusActionsSheet(
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = if (activeModelSupportsVision) {
-                                "Suportado por $activeModelName (visão llama.cpp)"
-                            } else {
-                                "Indisponível: $activeModelName não suporta visão (llama.cpp)"
+                            text = when {
+                                activeModelVisionReady -> "Visão pronta em $activeModelName (mmproj carregado)"
+                                activeModelSupportsVision -> "Requer projetor mmproj — toque para configurar"
+                                else -> "Indisponível: $activeModelName sem projetor de visão"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,

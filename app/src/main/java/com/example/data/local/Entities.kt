@@ -39,6 +39,8 @@ data class ModelSlotEntity(
     val downloadedBytes: Long = 0L,
     val isInstalled: Boolean = false,
     val supportsVision: Boolean = false,
+    val mmprojUrl: String = "",
+    val mmprojFilePath: String? = null,
     val contextLength: Int,
     val estimatedRamGb: Float,
     val description: String,

@@ -2,7 +2,14 @@ package com.example.engine
 
 import android.app.ActivityManager
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
+import android.os.Build
+import com.example.data.local.MessageEntity
 import com.example.data.local.MessageRole
 import com.example.data.local.ModelSlotEntity
 import com.example.util.NucleoLogger
@@ -35,12 +42,92 @@ private data class LoadedTextAttachment(
     val textContent: String?
 )
 
+private data class DecodedRgbImage(
+    val displayName: String,
+    val width: Int,
+    val height: Int,
+    val rgbBytes: ByteArray
+)
+
 private data class DocumentChunk(
     val fileName: String,
     val partNumber: Int,
     val totalParts: Int,
     val content: String
 )
+
+internal val CONTEXT_SIZE_STEPS = listOf(
+    4096, 8192, 12288, 16384, 24576, 32768, 49152, 65536, 98304, 131072
+)
+
+internal fun kvScaleFactor(kvK: String, kvV: String): Float {
+    fun weight(type: String): Float = when (type.uppercase()) {
+        "Q8_0" -> 0.54f
+        "Q5_1", "Q5_0" -> 0.36f
+        "Q4_1", "Q4_0" -> 0.30f
+        else -> 1.0f
+    }
+    return ((weight(kvK) + weight(kvV)) / 2f).coerceIn(0.28f, 1.0f)
+}
+
+internal fun estimateRamCeilingContext(
+    availMb: Long,
+    totalMb: Long,
+    modelMb: Long,
+    isModelAlreadyMapped: Boolean,
+    kvK: String,
+    kvV: String,
+    flashAttnMode: String
+): Int {
+    if (availMb <= 0L && totalMb <= 0L) return 32768
+
+    val headroomReserveMb = 380L
+    val weightAllowanceMb = if (isModelAlreadyMapped) 0L else (modelMb * 0.55f).toLong()
+    val effectiveAvailMb = if (availMb > 0L) {
+        (availMb - weightAllowanceMb - headroomReserveMb).coerceAtLeast(160L)
+    } else {
+        ((totalMb * 0.35f).toLong() - weightAllowanceMb).coerceAtLeast(240L)
+    }
+
+    val faMultiplier = if (flashAttnMode == FlashAttentionMode.DISABLED.id) 1.35f else 1.0f
+    // Estimativa conservadora de memória KV + workspace por bloco de 8K tokens
+    val mbPer8k = (96f * kvScaleFactor(kvK, kvV) * faMultiplier).coerceAtLeast(28f)
+    val maxSupportedByFreeRam = ((effectiveAvailMb / mbPer8k) * 8192f).toInt().coerceIn(4096, 131072)
+
+    val deviceHardCap = when {
+        totalMb in 1L..4400L -> 32768
+        totalMb in 4401L..6600L -> 65536
+        else -> 131072
+    }
+
+    val limit = minOf(maxSupportedByFreeRam, deviceHardCap)
+    return CONTEXT_SIZE_STEPS.lastOrNull { it <= limit } ?: 4096
+}
+
+internal fun compressHistoryDeterministically(
+    olderMessages: List<MessageEntity>,
+    maxChars: Int
+): String {
+    if (olderMessages.isEmpty()) return ""
+    val sb = StringBuilder("Resumo do histórico anterior:\n")
+    val perLineLimit = (maxChars / olderMessages.size.coerceAtLeast(1)).coerceIn(80, 260)
+    for (msg in olderMessages) {
+        val roleLabel = when (msg.role) {
+            MessageRole.USER -> "Usuário"
+            MessageRole.ASSISTANT -> "Assistente"
+            else -> "Nota"
+        }
+        val clean = msg.content
+            .replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (clean.isBlank()) continue
+        val snippet = if (clean.length > perLineLimit) clean.take(perLineLimit) + "..." else clean
+        if (sb.length + snippet.length + 20 > maxChars) break
+        sb.append("- ").append(roleLabel).append(": ").append(snippet).append('\n')
+    }
+    return sb.toString().trim()
+}
 
 internal fun splitTextIntoChunks(text: String, maxChars: Int): List<String> {
     if (text.isEmpty()) return emptyList()
@@ -88,6 +175,9 @@ class LlamaCppInferenceEngine(
     private var lastLoadedPath: String? = null
 
     @Volatile
+    private var lastLoadedMmprojPath: String = ""
+
+    @Volatile
     private var lastLoadedCtx: Int = 0
 
     @Volatile
@@ -105,8 +195,11 @@ class LlamaCppInferenceEngine(
     private val _thinkingCapability = MutableStateFlow(ThinkingCapability())
     override val thinkingCapability: StateFlow<ThinkingCapability> = _thinkingCapability.asStateFlow()
 
+    private val _visionReady = MutableStateFlow(false)
+    override val visionReady: StateFlow<Boolean> = _visionReady.asStateFlow()
+
     override val capabilities = EngineCapabilities(
-        engineName = "llama.cpp (arm64 + KleidiAI)",
+        engineName = "llama.cpp (arm64 + KleidiAI + mtmd)",
         engineVersion = "JNI Native",
         supportsStreaming = true,
         supportsLocalGguf = true,
@@ -114,11 +207,20 @@ class LlamaCppInferenceEngine(
         isStructuralMode = false
     )
 
+    override fun hasLoadedModel(): Boolean = lastLoadedPath != null && lastLoadedCtx > 0
+
     override fun clearThinkingCapability() {
         _thinkingCapability.value = ThinkingCapability()
+        _visionReady.value = false
     }
 
-    private fun refreshThinkingCapabilityFromNative() {
+    private fun resolveMmprojPath(modelSlot: ModelSlotEntity): String {
+        val path = modelSlot.mmprojFilePath ?: return ""
+        val file = File(path)
+        return if (file.exists() && file.length() > 16L) file.absolutePath else ""
+    }
+
+    private fun refreshCapabilitiesFromNative() {
         val modes = runCatching { LlamaCppNativeBridge.nativeGetThinkingModes().toList() }
             .getOrDefault(emptyList())
             .filter { it.isNotBlank() }
@@ -132,9 +234,11 @@ class LlamaCppInferenceEngine(
             supportedModes = modes,
             defaultMode = defaultMode
         )
+        val visReady = runCatching { LlamaCppNativeBridge.nativeIsVisionReady() }.getOrDefault(false)
+        _visionReady.value = visReady
         NucleoLogger.i(
             "Inference",
-            "Capacidade de thinking pelo template GGUF: suportado=${modes.isNotEmpty()}, modos=$modes, padrao=$defaultMode"
+            "Capacidades nativas: thinking=${modes.isNotEmpty()} modos=$modes padrao=$defaultMode | visionReady=$visReady"
         )
     }
 
@@ -150,9 +254,11 @@ class LlamaCppInferenceEngine(
             return false
         }
 
-        val ctxSize = computeSafeContextSize(modelSlot, modelFile, hasLargeAttachment = false)
+        val mmprojPath = resolveMmprojPath(modelSlot)
+        val ctxSize = computeInitialTargetContext(modelFile, runtimeConfig)
         if (
             lastLoadedPath == modelFile.absolutePath &&
+            lastLoadedMmprojPath == mmprojPath &&
             lastLoadedCtx == ctxSize &&
             lastLoadedKvK == runtimeConfig.kvCacheTypeK &&
             lastLoadedKvV == runtimeConfig.kvCacheTypeV &&
@@ -161,18 +267,16 @@ class LlamaCppInferenceEngine(
         ) {
             NucleoLogger.i(
                 "Inference",
-                "Modelo já pré-carregado em memória: ${modelFile.name} (ctx=$ctxSize, kv=${runtimeConfig.kvCacheTypeK}/${runtimeConfig.kvCacheTypeV}, fa=${runtimeConfig.flashAttentionMode})"
+                "Modelo já pré-carregado em memória: ${modelFile.name} (ctx=$ctxSize, kv=${runtimeConfig.kvCacheTypeK}/${runtimeConfig.kvCacheTypeV}, fa=${runtimeConfig.flashAttentionMode}, mmproj=${mmprojPath.isNotBlank()})"
             )
-            if (!_thinkingCapability.value.isSupported) {
-                refreshThinkingCapabilityFromNative()
-            }
+            refreshCapabilitiesFromNative()
             return true
         }
 
         _status.value = EngineState.INITIALIZING
         NucleoLogger.i(
             "Inference",
-            "Pré-carregando modelo ao iniciar chat: ${modelFile.name} (ctx=$ctxSize, kv=${runtimeConfig.kvCacheTypeK}/${runtimeConfig.kvCacheTypeV}, fa=${runtimeConfig.flashAttentionMode})..."
+            "Pré-carregando modelo: ${modelFile.name} (ctx=$ctxSize, kv=${runtimeConfig.kvCacheTypeK}/${runtimeConfig.kvCacheTypeV}, fa=${runtimeConfig.flashAttentionMode}, mmproj=${mmprojPath.isNotBlank()})..."
         )
 
         return try {
@@ -187,6 +291,7 @@ class LlamaCppInferenceEngine(
                     try {
                         val loaded = LlamaCppNativeBridge.nativeLoadModel(
                             modelPath = modelFile.absolutePath,
+                            mmprojPath = mmprojPath,
                             nCtxRequested = ctxSize,
                             kvTypeK = runtimeConfig.kvCacheTypeK,
                             kvTypeV = runtimeConfig.kvCacheTypeV,
@@ -198,22 +303,18 @@ class LlamaCppInferenceEngine(
                                 .getOrDefault(ctxSize)
                                 .takeIf { it > 0 } ?: ctxSize
                             lastLoadedPath = modelFile.absolutePath
+                            lastLoadedMmprojPath = mmprojPath
                             lastLoadedCtx = actualCtx
                             lastLoadedKvK = runtimeConfig.kvCacheTypeK
                             lastLoadedKvV = runtimeConfig.kvCacheTypeV
                             lastLoadedFaMode = runtimeConfig.flashAttentionMode
-                            refreshThinkingCapabilityFromNative()
+                            refreshCapabilitiesFromNative()
                             if (_status.value == EngineState.INITIALIZING) {
                                 _status.value = EngineState.READY
                             }
-                            NucleoLogger.i("Inference", "Pré-carregamento concluído com sucesso: ${modelFile.name}")
+                            NucleoLogger.i("Inference", "Pré-carregamento concluído: ${modelFile.name} (ctx=$actualCtx)")
                         } else {
-                            lastLoadedPath = null
-                            lastLoadedCtx = 0
-                            lastLoadedKvK = KvCacheType.F16.id
-                            lastLoadedKvV = KvCacheType.F16.id
-                            lastLoadedFaMode = FlashAttentionMode.AUTO.id
-                            clearThinkingCapability()
+                            resetLoadedState()
                             if (_status.value == EngineState.INITIALIZING) {
                                 _status.value = EngineState.ERROR
                             }
@@ -247,11 +348,17 @@ class LlamaCppInferenceEngine(
         }
     }
 
-    private fun computeSafeContextSize(
-        modelSlot: ModelSlotEntity,
-        modelFile: File,
-        hasLargeAttachment: Boolean
-    ): Int {
+    private fun resetLoadedState() {
+        lastLoadedPath = null
+        lastLoadedMmprojPath = ""
+        lastLoadedCtx = 0
+        lastLoadedKvK = KvCacheType.F16.id
+        lastLoadedKvV = KvCacheType.F16.id
+        lastLoadedFaMode = FlashAttentionMode.AUTO.id
+        clearThinkingCapability()
+    }
+
+    private fun queryRamCeiling(modelFile: File, runtimeConfig: EngineRuntimeConfig): Int {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
         var availMb = -1L
@@ -262,27 +369,26 @@ class LlamaCppInferenceEngine(
             totalMb = memInfo.totalMem / (1024L * 1024L)
         }
         val modelMb = modelFile.length() / (1024L * 1024L)
-        val slotTarget = modelSlot.contextLength.coerceIn(4096, 16384)
-
-        val capCtx = when {
-            availMb in 1L..900L -> 4096
-            hasLargeAttachment && (availMb >= 1700L || totalMb >= 5200L) -> 16384
-            hasLargeAttachment -> 8192
-            availMb >= 1400L || totalMb >= 5000L -> maxOf(8192, slotTarget.coerceAtMost(8192))
-            modelMb > 2400L && totalMb in 1L..4500L -> 4096
-            else -> 8192
-        }
-
-        val safeCtx = if (hasLargeAttachment) {
-            capCtx.coerceAtLeast(slotTarget.coerceAtMost(16384))
-        } else {
-            slotTarget.coerceIn(4096, capCtx)
-        }
+        val alreadyMapped = (lastLoadedPath == modelFile.absolutePath)
+        val ceiling = estimateRamCeilingContext(
+            availMb = availMb,
+            totalMb = totalMb,
+            modelMb = modelMb,
+            isModelAlreadyMapped = alreadyMapped,
+            kvK = runtimeConfig.kvCacheTypeK,
+            kvV = runtimeConfig.kvCacheTypeV,
+            flashAttnMode = runtimeConfig.flashAttentionMode
+        )
         NucleoLogger.i(
             "Inference",
-            "Memória p/ inferência: livre=${availMb}MB/${totalMb}MB, modelo=${modelMb}MB, ctx=$safeCtx (solicitado=${modelSlot.contextLength}, anexoGrande=$hasLargeAttachment)"
+            "Memória: livre=${availMb}MB/${totalMb}MB, modelo=${modelMb}MB, mapped=$alreadyMapped, tetoCtx=$ceiling, solicitado=${runtimeConfig.contextLength}"
         )
-        return safeCtx
+        return ceiling
+    }
+
+    private fun computeInitialTargetContext(modelFile: File, runtimeConfig: EngineRuntimeConfig): Int {
+        val ceiling = queryRamCeiling(modelFile, runtimeConfig)
+        return runtimeConfig.contextLength.coerceIn(4096, ceiling)
     }
 
     override fun generateStream(request: InferenceRequest): Flow<GenerationChunk> = callbackFlow {
@@ -325,46 +431,16 @@ class LlamaCppInferenceEngine(
 
             try {
                 val loadedAttachments = loadAttachmentsContent(request.attachments)
-                val totalAttachmentChars = loadedAttachments.sumOf { it.textContent?.length ?: 0 }
-                val hasLargeAttachment = totalAttachmentChars > 4000
+                val imageAttachments = request.attachments.filter { it.isImage }
+                val mmprojPath = resolveMmprojPath(request.modelSlot)
 
-                val rc = request.runtimeConfig
-                val ctxSize = computeSafeContextSize(request.modelSlot, modelFile, hasLargeAttachment)
-                val alreadyLoaded = (
-                    lastLoadedPath == modelFile.absolutePath &&
-                        lastLoadedCtx == ctxSize &&
-                        lastLoadedKvK == rc.kvCacheTypeK &&
-                        lastLoadedKvV == rc.kvCacheTypeV &&
-                        lastLoadedFaMode == rc.flashAttentionMode
-                    )
-                if (!alreadyLoaded) {
-                    _status.value = EngineState.INITIALIZING
-                    NucleoLogger.i(
-                        "Inference",
-                        "Carregando/ajustando contexto nativo (ctx=$ctxSize, kv=${rc.kvCacheTypeK}/${rc.kvCacheTypeV}, fa=${rc.flashAttentionMode})..."
-                    )
-                }
-                val loaded = LlamaCppNativeBridge.nativeLoadModel(
-                    modelPath = modelFile.absolutePath,
-                    nCtxRequested = ctxSize,
-                    kvTypeK = rc.kvCacheTypeK,
-                    kvTypeV = rc.kvCacheTypeV,
-                    flashAttnMode = rc.flashAttentionMode
-                )
-                LlamaCppNativeBridge.drainLogsToLogger()
-
-                if (!loaded) {
-                    lastLoadedPath = null
-                    lastLoadedCtx = 0
-                    lastLoadedKvK = KvCacheType.F16.id
-                    lastLoadedKvV = KvCacheType.F16.id
-                    lastLoadedFaMode = FlashAttentionMode.AUTO.id
-                    clearThinkingCapability()
-                    NucleoLogger.e("Inference", "nativeLoadModel retornou false para ${modelFile.absolutePath}")
-                    _status.value = EngineState.ERROR
+                if (imageAttachments.isNotEmpty() && mmprojPath.isBlank()) {
+                    NucleoLogger.w("Inference", "Imagem enviada sem mmproj configurado para ${request.modelSlot.displayName}")
+                    _status.value = EngineState.READY
                     trySend(
                         GenerationChunk(
-                            deltaText = "Não foi possível carregar o arquivo GGUF em `${modelFile.name}`. Verifique o log em `Downloads/NucleoChat` ou se há RAM disponível.",
+                            deltaText = "Este modelo precisa do projetor multimodal (**mmproj**) para interpretar imagens.\n\n" +
+                                "Acesse **Modelos** → **${request.modelSlot.displayName}** e toque em **Baixar mmproj** ou **Anexar mmproj (.gguf)**.",
                             isFinished = true,
                             tokensGenerated = 0,
                             elapsedMs = System.currentTimeMillis() - startedAt
@@ -375,47 +451,265 @@ class LlamaCppInferenceEngine(
                     return@launch
                 }
 
-                val actualCtx = runCatching { LlamaCppNativeBridge.nativeGetContextSize() }
-                    .getOrDefault(ctxSize)
-                    .takeIf { it > 0 } ?: ctxSize
+                val decodedImages = if (imageAttachments.isNotEmpty()) {
+                    imageAttachments.mapNotNull { att ->
+                        decodeAttachmentToRgb(att.uriString, att.displayName)
+                    }
+                } else {
+                    emptyList()
+                }
+
+                if (imageAttachments.isNotEmpty() && decodedImages.isEmpty()) {
+                    _status.value = EngineState.READY
+                    trySend(
+                        GenerationChunk(
+                            deltaText = "Não foi possível decodificar a imagem selecionada. Tente enviá-la novamente em formato JPEG ou PNG.",
+                            isFinished = true,
+                            tokensGenerated = 0,
+                            elapsedMs = System.currentTimeMillis() - startedAt
+                        )
+                    )
+                    finishedNormally = true
+                    close()
+                    return@launch
+                }
+
+                val rc = request.runtimeConfig
+                val ramCeilingCtx = queryRamCeiling(modelFile, rc)
+                val initialCtx = rc.contextLength.coerceIn(4096, ramCeilingCtx)
+                val alreadyLoaded = (
+                    lastLoadedPath == modelFile.absolutePath &&
+                        lastLoadedMmprojPath == mmprojPath &&
+                        lastLoadedCtx == initialCtx &&
+                        lastLoadedKvK == rc.kvCacheTypeK &&
+                        lastLoadedKvV == rc.kvCacheTypeV &&
+                        lastLoadedFaMode == rc.flashAttentionMode
+                    )
+                if (!alreadyLoaded) {
+                    _status.value = EngineState.INITIALIZING
+                    NucleoLogger.i(
+                        "Inference",
+                        "Carregando/ajustando contexto nativo (ctx=$initialCtx, kv=${rc.kvCacheTypeK}/${rc.kvCacheTypeV}, fa=${rc.flashAttentionMode}, mmproj=${mmprojPath.isNotBlank()})..."
+                    )
+                }
+
+                val loaded = LlamaCppNativeBridge.nativeLoadModel(
+                    modelPath = modelFile.absolutePath,
+                    mmprojPath = mmprojPath,
+                    nCtxRequested = initialCtx,
+                    kvTypeK = rc.kvCacheTypeK,
+                    kvTypeV = rc.kvCacheTypeV,
+                    flashAttnMode = rc.flashAttentionMode
+                )
+                LlamaCppNativeBridge.drainLogsToLogger()
+
+                if (!loaded) {
+                    resetLoadedState()
+                    NucleoLogger.e("Inference", "nativeLoadModel retornou false para ${modelFile.absolutePath}")
+                    _status.value = EngineState.ERROR
+                    trySend(
+                        GenerationChunk(
+                            deltaText = "Não foi possível carregar o arquivo GGUF em `${modelFile.name}`. Verifique os logs ou reduza o tamanho de contexto.",
+                            isFinished = true,
+                            tokensGenerated = 0,
+                            elapsedMs = System.currentTimeMillis() - startedAt
+                        )
+                    )
+                    finishedNormally = true
+                    close()
+                    return@launch
+                }
+
+                var actualCtx = runCatching { LlamaCppNativeBridge.nativeGetContextSize() }
+                    .getOrDefault(initialCtx)
+                    .takeIf { it > 0 } ?: initialCtx
                 lastLoadedPath = modelFile.absolutePath
+                lastLoadedMmprojPath = mmprojPath
                 lastLoadedCtx = actualCtx
                 lastLoadedKvK = rc.kvCacheTypeK
                 lastLoadedKvV = rc.kvCacheTypeV
                 lastLoadedFaMode = rc.flashAttentionMode
-                refreshThinkingCapabilityFromNative()
+                refreshCapabilitiesFromNative()
+
+                if (decodedImages.isNotEmpty() && !_visionReady.value) {
+                    _status.value = EngineState.READY
+                    trySend(
+                        GenerationChunk(
+                            deltaText = "O projetor **mmproj** selecionado não pôde ser inicializado com `${modelFile.name}`. Verifique se o arquivo `mmproj` corresponde exatamente à família e versão do modelo.",
+                            isFinished = true,
+                            tokensGenerated = 0,
+                            elapsedMs = System.currentTimeMillis() - startedAt
+                        )
+                    )
+                    finishedNormally = true
+                    close()
+                    return@launch
+                }
+
+                val textAttachments = loadedAttachments.filter { !it.textContent.isNullOrBlank() }
+                val totalAttachmentChars = textAttachments.sumOf { it.textContent?.length ?: 0 }
+                val cleanHistory = sanitizeHistoryForRequest(request)
+                val historyChars = cleanHistory.sumOf { it.content.length }
+                val basePromptChars = request.systemPrompt.length + request.userPrompt.length + historyChars
+                val totalDirectChars = totalAttachmentChars + basePromptChars
+
+                var singlePassCharBudget = computeSinglePassCharBudget(actualCtx)
+
+                // 1) Adaptação automática de contexto se o conteúdo exceder a janela atual e houver margem de RAM
+                if (totalDirectChars > singlePassCharBudget && actualCtx < ramCeilingCtx) {
+                    val estimatedRequiredTokens = ((totalDirectChars / 2.3f).toInt() + 1024)
+                    val targetAdaptedCtx = CONTEXT_SIZE_STEPS.firstOrNull {
+                        it > actualCtx && it <= ramCeilingCtx && it >= estimatedRequiredTokens
+                    } ?: ramCeilingCtx
+
+                    if (targetAdaptedCtx > actualCtx) {
+                        trySend(
+                            GenerationChunk(
+                                deltaText = "",
+                                contextNotice = ContextAdaptationNotice(
+                                    phase = ContextAdaptationPhase.ADAPTING,
+                                    message = "Contexto atingido — adaptando..."
+                                )
+                            )
+                        )
+                        _status.value = EngineState.INITIALIZING
+                        NucleoLogger.i(
+                            "Inference",
+                            "Contexto atingido ($totalDirectChars chars > $singlePassCharBudget); adaptando n_ctx $actualCtx -> $targetAdaptedCtx (teto RAM=$ramCeilingCtx)"
+                        )
+                        val reconfigured = LlamaCppNativeBridge.nativeLoadModel(
+                            modelPath = modelFile.absolutePath,
+                            mmprojPath = mmprojPath,
+                            nCtxRequested = targetAdaptedCtx,
+                            kvTypeK = rc.kvCacheTypeK,
+                            kvTypeV = rc.kvCacheTypeV,
+                            flashAttnMode = rc.flashAttentionMode
+                        )
+                        LlamaCppNativeBridge.drainLogsToLogger()
+                        if (reconfigured) {
+                            val newCtx = runCatching { LlamaCppNativeBridge.nativeGetContextSize() }
+                                .getOrDefault(actualCtx)
+                                .takeIf { it > 0 } ?: actualCtx
+                            if (newCtx > actualCtx) {
+                                actualCtx = newCtx
+                                lastLoadedCtx = actualCtx
+                                singlePassCharBudget = computeSinglePassCharBudget(actualCtx)
+                                refreshCapabilitiesFromNative()
+                                trySend(
+                                    GenerationChunk(
+                                        deltaText = "",
+                                        contextNotice = ContextAdaptationNotice(
+                                            phase = ContextAdaptationPhase.ADAPTED,
+                                            message = "Contexto adaptado para ${formatContextTokensLabel(actualCtx)}",
+                                            adaptedContextTokens = actualCtx
+                                        )
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 2) Compressão automática do histórico se bater no teto de memória/contexto com histórico longo
+                var effectiveHistory = cleanHistory
+                val currentHistoryChars = effectiveHistory.sumOf { it.content.length }
+                val needsHistoryCompression = effectiveHistory.size > 4 && (
+                    (request.systemPrompt.length + currentHistoryChars + request.userPrompt.length + totalAttachmentChars) > singlePassCharBudget ||
+                        (actualCtx >= ramCeilingCtx && currentHistoryChars > (singlePassCharBudget * 0.45f).toInt())
+                    )
+
+                if (needsHistoryCompression) {
+                    val keepRecent = effectiveHistory.takeLast(4)
+                    val olderTurns = effectiveHistory.dropLast(4)
+                    val olderChars = olderTurns.sumOf { it.content.length }
+                    if (olderTurns.isNotEmpty() && olderChars > 500) {
+                        trySend(
+                            GenerationChunk(
+                                deltaText = "",
+                                contextNotice = ContextAdaptationNotice(
+                                    phase = ContextAdaptationPhase.COMPRESSING,
+                                    message = "Teto de memória — comprimindo chat..."
+                                )
+                            )
+                        )
+                        _status.value = EngineState.GENERATING
+                        NucleoLogger.i(
+                            "Inference",
+                            "Comprimindo histórico do chat (${olderTurns.size} msgs antigas, $olderChars chars) em ctx=$actualCtx..."
+                        )
+                        val compressedSummary = compressChatHistory(
+                            scope = this,
+                            channel = this@callbackFlow,
+                            olderMessages = olderTurns,
+                            maxSummaryChars = (singlePassCharBudget * 0.22f).toInt().coerceIn(700, 3200),
+                            useJinja = rc.useJinjaTemplate
+                        )
+                        if (compressedSummary.isNotBlank()) {
+                            val summaryMsg = MessageEntity(
+                                conversationId = request.conversationId,
+                                role = MessageRole.SYSTEM_NOTE,
+                                content = compressedSummary
+                            )
+                            effectiveHistory = listOf(summaryMsg) + keepRecent
+                            trySend(
+                                GenerationChunk(
+                                    deltaText = "",
+                                    contextNotice = ContextAdaptationNotice(
+                                        phase = ContextAdaptationPhase.COMPRESSED,
+                                        message = "Chat comprimido • contexto em ${formatContextTokensLabel(actualCtx)}",
+                                        adaptedContextTokens = actualCtx
+                                    )
+                                )
+                            )
+                        }
+                    }
+                }
+
                 _status.value = EngineState.GENERATING
 
-                val singlePassCharBudget = computeSinglePassCharBudget(actualCtx)
-                val basePromptChars = request.systemPrompt.length +
-                    request.userPrompt.length +
-                    request.history.takeLast(16).sumOf { it.content.length }
+                val postCompressionHistoryChars = effectiveHistory.sumOf { it.content.length }
+                val totalContentToRead = totalAttachmentChars + request.userPrompt.length +
+                    request.systemPrompt.length + postCompressionHistoryChars
+                val needsChunkedReading = totalContentToRead > singlePassCharBudget &&
+                    (textAttachments.isNotEmpty() || request.userPrompt.length > (singlePassCharBudget * 0.65f).toInt())
 
-                val totalDirectChars = totalAttachmentChars + basePromptChars
-                val textAttachments = loadedAttachments.filter { !it.textContent.isNullOrBlank() }
-
-                val (roles, contents) = if (textAttachments.isNotEmpty() && totalDirectChars > singlePassCharBudget) {
+                val (roles, contents) = if (needsChunkedReading) {
                     NucleoLogger.i(
                         "Inference",
-                        "Anexo(s) excedem janela única ($totalDirectChars chars > orçamento $singlePassCharBudget chars em ctx=$actualCtx); iniciando leitura integral em partes..."
+                        "Conteúdo extenso ($totalContentToRead chars > janela $singlePassCharBudget chars em ctx=$actualCtx); iniciando leitura integral em partes..."
                     )
-                    val consolidatedAttachmentContext = processLargeAttachmentsInChunks(
+                    val largePastedPrompt = if (request.userPrompt.length > (singlePassCharBudget * 0.55f).toInt()) {
+                        request.userPrompt
+                    } else {
+                        null
+                    }
+                    val consolidatedContext = processLargeContentInChunks(
                         scope = this,
                         channel = this@callbackFlow,
                         request = request,
                         attachments = loadedAttachments,
+                        largePastedPrompt = largePastedPrompt,
                         ctxSize = actualCtx,
                         singlePassCharBudget = singlePassCharBudget
                     )
+                    val userPromptForFinalPass = if (largePastedPrompt != null) {
+                        "Responda integralmente com base no texto longo colado e analisado acima."
+                    } else {
+                        request.userPrompt
+                    }
                     buildChatArrays(
-                        request = request,
-                        attachmentContextOverride = consolidatedAttachmentContext,
+                        systemPrompt = request.systemPrompt,
+                        history = effectiveHistory,
+                        userPrompt = userPromptForFinalPass,
+                        attachmentContextOverride = consolidatedContext,
                         maxHistoryItems = 6
                     )
                 } else {
                     val directContext = buildDirectAttachmentContext(loadedAttachments)
                     buildChatArrays(
-                        request = request,
+                        systemPrompt = request.systemPrompt,
+                        history = effectiveHistory,
+                        userPrompt = request.userPrompt,
                         attachmentContextOverride = directContext,
                         maxHistoryItems = 16
                     )
@@ -423,15 +717,15 @@ class LlamaCppInferenceEngine(
 
                 coroutineContext.ensureActive()
 
-                val finalPhaseLabel = if (textAttachments.isNotEmpty() && totalDirectChars > singlePassCharBudget) {
-                    "Consolidando resposta"
-                } else {
-                    "Processando prompt"
+                val finalPhaseLabel = when {
+                    decodedImages.isNotEmpty() -> "Analisando imagem"
+                    needsChunkedReading -> "Consolidando resposta"
+                    else -> "Processando prompt"
                 }
 
                 NucleoLogger.i(
                     "Inference",
-                    "Disparando nativeGenerateStream final: msgs=${roles.size}, promptChars=${contents.sumOf { it.length }}, temp=${request.parameters.temperature}, topP=${request.parameters.topP}, topK=${request.parameters.topK}, maxTokens=${request.parameters.maxTokens}, thinking=${request.thinkingMode}, jinja=${rc.useJinjaTemplate}"
+                    "Disparando nativeGenerateStream final: msgs=${roles.size}, imgs=${decodedImages.size}, promptChars=${contents.sumOf { it.length }}, temp=${request.parameters.temperature}, maxTokens=${request.parameters.maxTokens}, thinking=${request.thinkingMode}, jinja=${rc.useJinjaTemplate}"
                 )
 
                 val firstTokenReceived = AtomicBoolean(false)
@@ -495,6 +789,10 @@ class LlamaCppInferenceEngine(
                     }
                 }
 
+                val imageRgbs = decodedImages.map { it.rgbBytes }.toTypedArray()
+                val imageWidths = decodedImages.map { it.width }.toIntArray()
+                val imageHeights = decodedImages.map { it.height }.toIntArray()
+
                 val result = try {
                     LlamaCppNativeBridge.nativeGenerateStream(
                         roles = roles,
@@ -506,6 +804,9 @@ class LlamaCppInferenceEngine(
                         maxTokens = request.parameters.maxTokens,
                         thinkingMode = request.thinkingMode,
                         useJinja = rc.useJinjaTemplate,
+                        imageRgbs = imageRgbs,
+                        imageWidths = imageWidths,
+                        imageHeights = imageHeights,
                         callback = callback
                     )
                 } finally {
@@ -536,9 +837,15 @@ class LlamaCppInferenceEngine(
                     )
                 } else if (result < 0) {
                     _status.value = EngineState.ERROR
+                    val errText = when (result) {
+                        -10 -> "Projetor multimodal (`mmproj`) não carregado ou incompatível com este modelo."
+                        -11 -> "Não foi possível processar os tokens da imagem no projetor multimodal (`mmproj`)."
+                        -12 -> "A imagem mais o histórico excedem o contexto atual (${formatContextTokensLabel(actualCtx)}). Aumente o contexto ou inicie um novo chat."
+                        else -> "\n\n[Erro nativo llama.cpp: código $result. Consulte Downloads/NucleoChat]"
+                    }
                     trySend(
                         GenerationChunk(
-                            deltaText = "\n\n[Erro nativo llama.cpp: código $result. Consulte Downloads/NucleoChat]",
+                            deltaText = errText,
                             isFinished = true,
                             tokensGenerated = tokenCount,
                             elapsedMs = elapsed
@@ -602,9 +909,57 @@ class LlamaCppInferenceEngine(
     }
 
     private fun computeSinglePassCharBudget(ctxSize: Int): Int {
-        val reserveTokens = minOf(ctxSize / 4, 1536).coerceAtLeast(512)
+        val reserveTokens = minOf(ctxSize / 4, 2048).coerceAtLeast(512)
         val availablePromptTokens = (ctxSize - reserveTokens).coerceAtLeast(1024)
         return (availablePromptTokens * 2.4f).toInt().coerceAtLeast(3000)
+    }
+
+    private fun sanitizeHistoryForRequest(request: InferenceRequest): List<MessageEntity> {
+        val recent = request.history.filter { it.content.isNotBlank() }
+        return if (
+            recent.lastOrNull()?.role == MessageRole.USER &&
+            recent.lastOrNull()?.content?.trim() == request.userPrompt.trim()
+        ) {
+            recent.dropLast(1)
+        } else {
+            recent
+        }
+    }
+
+    private suspend fun compressChatHistory(
+        scope: CoroutineScope,
+        channel: ProducerScope<GenerationChunk>,
+        olderMessages: List<MessageEntity>,
+        maxSummaryChars: Int,
+        useJinja: Boolean
+    ): String {
+        val deterministicFallback = compressHistoryDeterministically(olderMessages, maxSummaryChars)
+        val transcript = olderMessages.joinToString("\n\n") { msg ->
+            val role = when (msg.role) {
+                MessageRole.USER -> "Usuário"
+                MessageRole.ASSISTANT -> "Assistente"
+                else -> "Sistema"
+            }
+            val cleaned = stripCompletedThinking(msg.content).trim()
+            "$role: $cleaned"
+        }.take(9000)
+
+        if (transcript.isBlank()) return ""
+
+        val llmSummary = runInternalPass(
+            scope = scope,
+            channel = channel,
+            phaseLabel = "Comprimindo histórico",
+            systemPrompt = "Resuma a conversa abaixo em tópicos objetivos em português, preservando fatos, decisões, nomes e preferências do usuário.",
+            userPrompt = transcript,
+            maxTokens = 320,
+            useJinja = useJinja
+        )
+        return if (llmSummary.isNotBlank()) {
+            "Resumo do histórico anterior:\n${llmSummary.take(maxSummaryChars)}"
+        } else {
+            deterministicFallback
+        }
     }
 
     private fun CoroutineScope.launchWatchdog(
@@ -629,11 +984,12 @@ class LlamaCppInferenceEngine(
         }
     }
 
-    private suspend fun processLargeAttachmentsInChunks(
+    private suspend fun processLargeContentInChunks(
         scope: CoroutineScope,
         channel: ProducerScope<GenerationChunk>,
         request: InferenceRequest,
         attachments: List<LoadedTextAttachment>,
+        largePastedPrompt: String?,
         ctxSize: Int,
         singlePassCharBudget: Int
     ): String {
@@ -641,9 +997,16 @@ class LlamaCppInferenceEngine(
         val nonTextNotes = StringBuilder()
         val rawChunks = mutableListOf<Pair<String, String>>()
 
+        if (!largePastedPrompt.isNullOrBlank()) {
+            val pastedPieces = splitTextIntoChunks(largePastedPrompt, chunkCharLimit)
+            for (piece in pastedPieces) {
+                rawChunks += "Texto colado no chat" to piece
+            }
+        }
+
         for (att in attachments) {
             if (att.isImage) {
-                nonTextNotes.append("[Imagem anexada: ${att.displayName} (${att.mimeType}) — projetor multimodal mtmd não carregado]\n")
+                continue
             } else if (att.textContent.isNullOrBlank()) {
                 nonTextNotes.append("[Arquivo anexado: ${att.displayName} (${att.mimeType})]\n")
             } else {
@@ -652,6 +1015,10 @@ class LlamaCppInferenceEngine(
                     rawChunks += att.displayName to piece
                 }
             }
+        }
+
+        if (rawChunks.isEmpty()) {
+            return nonTextNotes.toString().trim()
         }
 
         val totalParts = rawChunks.size
@@ -664,8 +1031,10 @@ class LlamaCppInferenceEngine(
             )
         }
 
-        val userQuestion = request.userPrompt.ifBlank {
-            "Analise e resuma integralmente todo o conteúdo deste arquivo."
+        val userQuestion = when {
+            largePastedPrompt != null -> "Analise, organize e responda integralmente sobre o texto colado."
+            request.userPrompt.isNotBlank() -> request.userPrompt
+            else -> "Analise e resuma integralmente todo o conteúdo deste arquivo."
         }
         val extractionTokensPerPart = when {
             totalParts <= 4 -> 768
@@ -681,10 +1050,10 @@ class LlamaCppInferenceEngine(
         val extractedNotes = mutableListOf<String>()
         for (chunk in docChunks) {
             scope.coroutineContext.ensureActive()
-            val phaseLabel = "Lendo arquivo (${chunk.partNumber}/${chunk.totalParts})"
+            val phaseLabel = "Lendo conteúdo (${chunk.partNumber}/${chunk.totalParts})"
             val extractPrompt = buildString {
-                appendLine("Você está analisando a parte ${chunk.partNumber} de ${chunk.totalParts} do arquivo \"${chunk.fileName}\".")
-                appendLine("Pedido do usuário: \"$userQuestion\"")
+                appendLine("Você está analisando a parte ${chunk.partNumber} de ${chunk.totalParts} de \"${chunk.fileName}\".")
+                appendLine("Objetivo do usuário: \"$userQuestion\"")
                 appendLine("Extraia de forma fiel, objetiva e completa todos os fatos, dados, números, trechos importantes e respostas presentes nesta parte.")
                 appendLine()
                 appendLine("--- INÍCIO PARTE ${chunk.partNumber}/${chunk.totalParts} (${chunk.fileName}) ---")
@@ -718,7 +1087,7 @@ class LlamaCppInferenceEngine(
                     channel = channel,
                     phaseLabel = label,
                     systemPrompt = "Consolide as anotações abaixo preservando todos os fatos, números e detalhes relevantes para o pedido do usuário.",
-                    userPrompt = "Pedido do usuário: \"$userQuestion\"\n\nAnotações extraídas:\n$groupText",
+                    userPrompt = "Objetivo do usuário: \"$userQuestion\"\n\nAnotações extraídas:\n$groupText",
                     maxTokens = 640,
                     useJinja = request.runtimeConfig.useJinjaTemplate
                 )
@@ -736,7 +1105,7 @@ class LlamaCppInferenceEngine(
                 appendLine(nonTextNotes.toString().trim())
                 appendLine()
             }
-            appendLine("=== LEITURA COMPLETA DOS ARQUIVOS ANEXADOS ($totalParts partes analisadas) ===")
+            appendLine("=== LEITURA COMPLETA ($totalParts partes analisadas) ===")
             appendLine(mergedNotes)
             append("=== FIM DO CONTEÚDO ANALISADO ===")
         }.trim()
@@ -801,6 +1170,9 @@ class LlamaCppInferenceEngine(
                 maxTokens = maxTokens,
                 thinkingMode = "off",
                 useJinja = useJinja,
+                imageRgbs = emptyArray(),
+                imageWidths = IntArray(0),
+                imageHeights = IntArray(0),
                 callback = callback
             )
         } finally {
@@ -815,32 +1187,25 @@ class LlamaCppInferenceEngine(
     }
 
     private fun buildChatArrays(
-        request: InferenceRequest,
+        systemPrompt: String,
+        history: List<MessageEntity>,
+        userPrompt: String,
         attachmentContextOverride: String,
         maxHistoryItems: Int
     ): Pair<Array<String>, Array<String>> {
         val roles = mutableListOf<String>()
         val contents = mutableListOf<String>()
 
-        if (request.systemPrompt.isNotBlank()) {
+        if (systemPrompt.isNotBlank()) {
             roles += "system"
-            contents += request.systemPrompt.trim()
+            contents += systemPrompt.trim()
         }
 
-        val recentHistory = request.history
+        val recentHistory = history
             .filter { it.content.isNotBlank() }
             .takeLast(maxHistoryItems)
 
-        val historyWithoutDuplicateTail = if (
-            recentHistory.lastOrNull()?.role == MessageRole.USER &&
-            recentHistory.lastOrNull()?.content?.trim() == request.userPrompt.trim()
-        ) {
-            recentHistory.dropLast(1)
-        } else {
-            recentHistory
-        }
-
-        for (msg in historyWithoutDuplicateTail) {
+        for (msg in recentHistory) {
             val mappedRole = when (msg.role) {
                 MessageRole.USER -> "user"
                 MessageRole.ASSISTANT -> "assistant"
@@ -861,8 +1226,8 @@ class LlamaCppInferenceEngine(
                 append(attachmentContextOverride)
                 append("\n\n")
             }
-            append(request.userPrompt)
-        }.trim()
+            append(userPrompt)
+        }.trim().ifBlank { "Descreva detalhadamente o conteúdo enviado." }
 
         roles += "user"
         contents += finalUserPrompt
@@ -895,7 +1260,7 @@ class LlamaCppInferenceEngine(
         val sb = StringBuilder()
         for (att in attachments) {
             if (att.isImage) {
-                sb.append("[Imagem anexada: ${att.displayName} (${att.mimeType}) — projetor multimodal mtmd não carregado]\n")
+                continue
             } else if (att.textContent != null) {
                 sb.append("--- Arquivo: ${att.displayName} ---\n")
                 sb.append(att.textContent)
@@ -905,6 +1270,134 @@ class LlamaCppInferenceEngine(
             }
         }
         return sb.toString().trim()
+    }
+
+    private fun decodeAttachmentToRgb(
+        uriString: String,
+        displayName: String,
+        maxEdge: Int = 768
+    ): DecodedRgbImage? {
+        return try {
+            val uri = Uri.parse(uriString)
+            var bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val source = ImageDecoder.createSource(context.contentResolver, uri)
+                ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    val srcW = info.size.width
+                    val srcH = info.size.height
+                    val longest = maxOf(srcW, srcH)
+                    if (longest > maxEdge && srcW > 0 && srcH > 0) {
+                        val scale = maxEdge.toFloat() / longest.toFloat()
+                        decoder.setTargetSize(
+                            (srcW * scale).toInt().coerceAtLeast(1),
+                            (srcH * scale).toInt().coerceAtLeast(1)
+                        )
+                    }
+                }
+            } else {
+                decodeLegacyBitmapWithExif(uri, maxEdge)
+            } ?: return null
+
+            if (bitmap.config != Bitmap.Config.ARGB_8888) {
+                val converted = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                if (converted != null) {
+                    bitmap.recycle()
+                    bitmap = converted
+                }
+            }
+
+            val width = bitmap.width
+            val height = bitmap.height
+            if (width <= 0 || height <= 0) {
+                bitmap.recycle()
+                return null
+            }
+
+            val pixels = IntArray(width * height)
+            bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+            bitmap.recycle()
+
+            val rgb = ByteArray(width * height * 3)
+            var outIdx = 0
+            for (pixel in pixels) {
+                rgb[outIdx++] = ((pixel shr 16) and 0xFF).toByte()
+                rgb[outIdx++] = ((pixel shr 8) and 0xFF).toByte()
+                rgb[outIdx++] = (pixel and 0xFF).toByte()
+            }
+            NucleoLogger.i(
+                "Inference",
+                "Imagem decodificada p/ mtmd: '$displayName' (${width}x$height, ${rgb.size} bytes RGB)"
+            )
+            DecodedRgbImage(displayName = displayName, width = width, height = height, rgbBytes = rgb)
+        } catch (t: Throwable) {
+            NucleoLogger.e("Inference", "Falha ao decodificar imagem '$displayName'", t)
+            null
+        }
+    }
+
+    private fun decodeLegacyBitmapWithExif(uri: Uri, maxEdge: Int): Bitmap? {
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, boundsOpts)
+        }
+        val rawW = boundsOpts.outWidth
+        val rawH = boundsOpts.outHeight
+        if (rawW <= 0 || rawH <= 0) return null
+
+        var sampleSize = 1
+        while (maxOf(rawW / sampleSize, rawH / sampleSize) > maxEdge * 2) {
+            sampleSize *= 2
+        }
+
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        var bitmap = context.contentResolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, decodeOpts)
+        } ?: return null
+
+        val orientation = context.contentResolver.openInputStream(uri)?.use { stream ->
+            runCatching {
+                ExifInterface(stream).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+        } ?: ExifInterface.ORIENTATION_NORMAL
+
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+        }
+
+        if (!matrix.isIdentity) {
+            val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+            if (rotated !== bitmap) {
+                bitmap.recycle()
+                bitmap = rotated
+            }
+        }
+
+        val longest = maxOf(bitmap.width, bitmap.height)
+        if (longest > maxEdge) {
+            val scale = maxEdge.toFloat() / longest.toFloat()
+            val scaled = Bitmap.createScaledBitmap(
+                bitmap,
+                (bitmap.width * scale).toInt().coerceAtLeast(1),
+                (bitmap.height * scale).toInt().coerceAtLeast(1),
+                true
+            )
+            if (scaled !== bitmap) {
+                bitmap.recycle()
+                bitmap = scaled
+            }
+        }
+        return bitmap
     }
 
     private fun readFullTextAttachment(

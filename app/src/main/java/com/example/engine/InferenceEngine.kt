@@ -35,8 +35,31 @@ data class EngineRuntimeConfig(
     val kvCacheTypeK: String = KvCacheType.F16.id,
     val kvCacheTypeV: String = KvCacheType.F16.id,
     val flashAttentionMode: String = FlashAttentionMode.AUTO.id,
-    val useJinjaTemplate: Boolean = true
+    val useJinjaTemplate: Boolean = true,
+    val contextLength: Int = 8192
 )
+
+enum class ContextAdaptationPhase {
+    ADAPTING,
+    ADAPTED,
+    COMPRESSING,
+    COMPRESSED
+}
+
+data class ContextAdaptationNotice(
+    val phase: ContextAdaptationPhase,
+    val message: String,
+    val adaptedContextTokens: Int? = null
+)
+
+fun formatContextTokensLabel(tokens: Int): String {
+    val safe = tokens.coerceAtLeast(1024)
+    return if (safe % 1024 == 0) {
+        "${safe / 1024}K"
+    } else {
+        "${(safe / 1024f).toInt()}K"
+    }
+}
 
 data class ChatAttachment(
     val id: String = UUID.randomUUID().toString(),
@@ -92,7 +115,8 @@ data class GenerationChunk(
     val isPrefill: Boolean = false,
     val prefillProcessedTokens: Int = 0,
     val prefillTotalTokens: Int = 0,
-    val prefillPhaseLabel: String = "Processando prompt"
+    val prefillPhaseLabel: String = "Processando prompt",
+    val contextNotice: ContextAdaptationNotice? = null
 )
 
 data class EngineCapabilities(
@@ -114,6 +138,9 @@ interface InferenceEngine {
     val capabilities: EngineCapabilities
     val thinkingCapability: StateFlow<ThinkingCapability>
         get() = MutableStateFlow(ThinkingCapability())
+    val visionReady: StateFlow<Boolean>
+        get() = MutableStateFlow(false)
+    fun hasLoadedModel(): Boolean = false
     suspend fun preloadModel(
         modelSlot: ModelSlotEntity,
         runtimeConfig: EngineRuntimeConfig = EngineRuntimeConfig()

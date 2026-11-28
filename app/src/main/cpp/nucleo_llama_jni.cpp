@@ -24,6 +24,10 @@
 #ifdef NUCLEO_HAS_LLAMA_COMMON
 #include "chat.h"
 #endif
+#ifdef NUCLEO_HAS_MTMD
+#include "mtmd.h"
+#include "mtmd-helper.h"
+#endif
 
 #define LOG_TAG "NucleoLlamaJNI"
 
@@ -93,6 +97,10 @@ std::string g_loaded_kv_type_k = "F16";
 std::string g_loaded_kv_type_v = "F16";
 std::string g_loaded_fa_mode = "AUTO";
 std::vector<llama_token> g_cached_tokens;
+#ifdef NUCLEO_HAS_MTMD
+mtmd_context * g_mtmd_ctx = nullptr;
+std::string g_loaded_mmproj_path;
+#endif
 std::atomic<bool> g_cancel_requested{false};
 std::atomic<bool> g_backend_initialized{false};
 
@@ -119,7 +127,20 @@ void ensure_backend_init() {
     }
 }
 
+#ifdef NUCLEO_HAS_MTMD
+void free_mmproj_locked() {
+    if (g_mtmd_ctx != nullptr) {
+        mtmd_free(g_mtmd_ctx);
+        g_mtmd_ctx = nullptr;
+    }
+    g_loaded_mmproj_path.clear();
+}
+#endif
+
 void unload_locked() {
+#ifdef NUCLEO_HAS_MTMD
+    free_mmproj_locked();
+#endif
     if (g_ctx != nullptr) {
         llama_free(g_ctx);
         g_ctx = nullptr;
@@ -372,6 +393,80 @@ std::string extract_chat_prompt_str(const PromptT & prompt) {
     } else {
         return std::string(prompt);
     }
+}
+#endif
+
+#ifdef NUCLEO_HAS_MTMD
+template <typename T, typename = void>
+struct has_mtmd_warmup : std::false_type {};
+
+template <typename T>
+struct has_mtmd_warmup<T, std::void_t<decltype(std::declval<T &>().warmup)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct has_mtmd_print_timings : std::false_type {};
+
+template <typename T>
+struct has_mtmd_print_timings<T, std::void_t<decltype(std::declval<T &>().print_timings)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct has_mtmd_media_marker : std::false_type {};
+
+template <typename T>
+struct has_mtmd_media_marker<T, std::void_t<decltype(std::declval<T &>().media_marker)>> : std::true_type {};
+
+bool load_mmproj_locked(const std::string & mmproj_path) {
+    if (mmproj_path.empty()) {
+        free_mmproj_locked();
+        return false;
+    }
+    if (g_model == nullptr) {
+        LOGE("load_mmproj_locked chamado sem g_model carregado");
+        return false;
+    }
+    if (g_mtmd_ctx != nullptr && g_loaded_mmproj_path == mmproj_path) {
+        return mtmd_support_vision(g_mtmd_ctx);
+    }
+
+    free_mmproj_locked();
+
+    uint64_t mmproj_bytes = 0;
+    if (!verify_gguf_file(mmproj_path, mmproj_bytes)) {
+        LOGE("Arquivo mmproj inválido ou inacessível: %s", mmproj_path.c_str());
+        return false;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    mtmd_context_params mparams = mtmd_context_params_default();
+    mparams.use_gpu = llama_supports_gpu_offload();
+    mparams.n_threads = recommended_prefill_threads();
+    if constexpr (has_mtmd_print_timings<mtmd_context_params>::value) {
+        mparams.print_timings = false;
+    }
+    if constexpr (has_mtmd_warmup<mtmd_context_params>::value) {
+        mparams.warmup = false;
+    }
+    if constexpr (has_mtmd_media_marker<mtmd_context_params>::value) {
+        mparams.media_marker = mtmd_default_marker();
+    }
+
+    g_mtmd_ctx = mtmd_init_from_file(mmproj_path.c_str(), g_model, mparams);
+    if (g_mtmd_ctx == nullptr) {
+        LOGE("mtmd_init_from_file falhou para %s", mmproj_path.c_str());
+        return false;
+    }
+    g_loaded_mmproj_path = mmproj_path;
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0
+    ).count();
+    const bool supports_vis = mtmd_support_vision(g_mtmd_ctx);
+    LOGI("Projetor multimodal carregado em %lld ms (%.1f MB, vision=%d, threads=%d): %s",
+         static_cast<long long>(elapsed_ms),
+         static_cast<double>(mmproj_bytes) / (1024.0 * 1024.0),
+         supports_vis ? 1 : 0,
+         mparams.n_threads,
+         mmproj_path.c_str());
+    return supports_vis;
 }
 #endif
 
@@ -853,6 +948,7 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
     JNIEnv * env,
     jobject /* thiz */,
     jstring jmodel_path,
+    jstring jmmproj_path,
     jint n_ctx_requested,
     jstring jkv_type_k,
     jstring jkv_type_v,
@@ -867,8 +963,9 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
         LOGE("nativeLoadModel: caminho vazio");
         return JNI_FALSE;
     }
+    const std::string mmproj_path = jstring_to_std(env, jmmproj_path);
 
-    const int32_t target_ctx = std::clamp(static_cast<int32_t>(n_ctx_requested), 512, 32768);
+    const int32_t target_ctx = std::clamp(static_cast<int32_t>(n_ctx_requested), 512, 131072);
     std::string kv_k_label = normalize_kv_label(jstring_to_std(env, jkv_type_k));
     std::string kv_v_label = normalize_kv_label(jstring_to_std(env, jkv_type_v));
     std::string fa_label = normalize_fa_label(jstring_to_std(env, jfa_mode), kv_v_label);
@@ -879,8 +976,18 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
         g_loaded_kv_type_k == kv_k_label &&
         g_loaded_kv_type_v == kv_v_label &&
         g_loaded_fa_mode == fa_label) {
-        LOGI("nativeLoadModel: reutilizando modelo já em memória (%s, n_ctx=%d, kv=%s/%s, fa=%s)",
-             model_path.c_str(), target_ctx, kv_k_label.c_str(), kv_v_label.c_str(), fa_label.c_str());
+#ifdef NUCLEO_HAS_MTMD
+        if (g_loaded_mmproj_path != mmproj_path) {
+            if (!mmproj_path.empty()) {
+                load_mmproj_locked(mmproj_path);
+            } else {
+                free_mmproj_locked();
+            }
+        }
+#endif
+        LOGI("nativeLoadModel: reutilizando modelo já em memória (%s, n_ctx=%d, kv=%s/%s, fa=%s, mmproj=%s)",
+             model_path.c_str(), target_ctx, kv_k_label.c_str(), kv_v_label.c_str(), fa_label.c_str(),
+             mmproj_path.empty() ? "none" : mmproj_path.c_str());
         return JNI_TRUE;
     }
 
@@ -969,7 +1076,7 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
     configure_context_params(cparams, kv_k_label, kv_v_label, fa_label);
 
     g_ctx = llama_init_from_model(g_model, cparams);
-    if (g_ctx == nullptr && effective_ctx > 4096) {
+    while (g_ctx == nullptr && effective_ctx > 4096) {
         const int32_t fallback_ctx = std::max<int32_t>(4096, effective_ctx / 2);
         LOGI("Falha ao alocar contexto n_ctx=%d; tentando fallback para n_ctx=%d...", effective_ctx, fallback_ctx);
         effective_ctx = fallback_ctx;
@@ -1001,6 +1108,15 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
     g_loaded_kv_type_v = kv_v_label;
     g_loaded_fa_mode = fa_label;
     g_cached_tokens.clear();
+
+#ifdef NUCLEO_HAS_MTMD
+    if (!mmproj_path.empty()) {
+        load_mmproj_locked(mmproj_path);
+    } else {
+        free_mmproj_locked();
+    }
+#endif
+
     LOGI("Contexto criado em %lld ms (n_ctx=%d, kv_k=%s, kv_v=%s, fa=%s, threads_decode=%d, threads_prefill=%d, big_cores=%d, hw_cores=%u)",
          static_cast<long long>(ctx_ms),
          effective_ctx,
@@ -1012,6 +1128,21 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
          detect_big_core_count(),
          std::thread::hardware_concurrency());
     return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_example_engine_LlamaCppNativeBridge_nativeIsVisionReady(
+    JNIEnv * /* env */,
+    jobject /* thiz */
+) {
+    std::lock_guard<std::mutex> lock(g_engine_mutex);
+#ifdef NUCLEO_HAS_MTMD
+    return (g_model != nullptr && g_ctx != nullptr && g_mtmd_ctx != nullptr && mtmd_support_vision(g_mtmd_ctx))
+        ? JNI_TRUE
+        : JNI_FALSE;
+#else
+    return JNI_FALSE;
+#endif
 }
 
 JNIEXPORT jint JNICALL
@@ -1055,6 +1186,9 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
     jint max_tokens,
     jstring jthinking_mode,
     jboolean juse_jinja,
+    jobjectArray jimage_rgbs,
+    jintArray jimage_widths,
+    jintArray jimage_heights,
     jobject callback
 ) {
     std::lock_guard<std::mutex> lock(g_engine_mutex);
@@ -1079,6 +1213,48 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
         return -2;
     }
 
+    struct RawImageInput {
+        int width;
+        int height;
+        std::vector<unsigned char> rgb;
+    };
+    std::vector<RawImageInput> images;
+    if (jimage_rgbs != nullptr && jimage_widths != nullptr && jimage_heights != nullptr) {
+        const jsize img_count = env->GetArrayLength(jimage_rgbs);
+        const jsize w_count = env->GetArrayLength(jimage_widths);
+        const jsize h_count = env->GetArrayLength(jimage_heights);
+        const jsize safe_count = std::min(img_count, std::min(w_count, h_count));
+        if (safe_count > 0) {
+            std::vector<jint> widths(static_cast<size_t>(safe_count));
+            std::vector<jint> heights(static_cast<size_t>(safe_count));
+            env->GetIntArrayRegion(jimage_widths, 0, safe_count, widths.data());
+            env->GetIntArrayRegion(jimage_heights, 0, safe_count, heights.data());
+            images.reserve(static_cast<size_t>(safe_count));
+            for (jsize idx = 0; idx < safe_count; ++idx) {
+                auto jrgb = static_cast<jbyteArray>(env->GetObjectArrayElement(jimage_rgbs, idx));
+                if (jrgb == nullptr) continue;
+                const jsize rgb_len = env->GetArrayLength(jrgb);
+                const int w = static_cast<int>(widths[static_cast<size_t>(idx)]);
+                const int h = static_cast<int>(heights[static_cast<size_t>(idx)]);
+                const size_t expected_len = (w > 0 && h > 0)
+                    ? static_cast<size_t>(w) * static_cast<size_t>(h) * 3ULL
+                    : 0ULL;
+                if (expected_len > 0 && static_cast<size_t>(rgb_len) == expected_len) {
+                    RawImageInput item;
+                    item.width = w;
+                    item.height = h;
+                    item.rgb.resize(expected_len);
+                    env->GetByteArrayRegion(jrgb, 0, rgb_len, reinterpret_cast<jbyte *>(item.rgb.data()));
+                    images.push_back(std::move(item));
+                } else {
+                    LOGE("Imagem %d ignorada: tamanho RGB inválido (%d vs %zu para %dx%d)",
+                         static_cast<int>(idx), static_cast<int>(rgb_len), expected_len, w, h);
+                }
+                env->DeleteLocalRef(jrgb);
+            }
+        }
+    }
+
     const jsize msg_count = env->GetArrayLength(jroles);
     std::vector<std::string> role_storage;
     std::vector<std::string> content_storage;
@@ -1100,6 +1276,40 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
             role_storage.back().c_str(),
             content_storage.back().c_str()
         });
+    }
+
+    if (!images.empty()) {
+#ifdef NUCLEO_HAS_MTMD
+        if (g_mtmd_ctx == nullptr || !mtmd_support_vision(g_mtmd_ctx)) {
+            LOGE("Imagem enviada sem projetor multimodal (mmproj) ativo");
+            return -10;
+        }
+        const char * marker_cstr = mtmd_default_marker();
+        const std::string marker = (marker_cstr != nullptr && marker_cstr[0] != '\0')
+            ? std::string(marker_cstr)
+            : std::string("<__media__>");
+        std::string marker_prefix;
+        for (size_t i = 0; i < images.size(); ++i) {
+            marker_prefix += marker;
+            marker_prefix.push_back('\n');
+        }
+        size_t target_idx = content_storage.size();
+        for (size_t i = role_storage.size(); i > 0; --i) {
+            if (to_lower_ascii(role_storage[i - 1]) == "user") {
+                target_idx = i - 1;
+                break;
+            }
+        }
+        if (target_idx < content_storage.size()) {
+            if (content_storage[target_idx].find(marker) == std::string::npos) {
+                content_storage[target_idx] = marker_prefix + content_storage[target_idx];
+                chat_msgs[target_idx].content = content_storage[target_idx].c_str();
+            }
+        }
+#else
+        LOGE("Binário nativo compilado sem suporte libmtmd (NUCLEO_HAS_MTMD)");
+        return -10;
+#endif
     }
 
     const std::string thinking_mode = jstring_to_std(env, jthinking_mode);
@@ -1206,129 +1416,247 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
 
     const llama_vocab * vocab = llama_model_get_vocab(g_model);
     const int32_t n_ctx = static_cast<int32_t>(llama_n_ctx(g_ctx));
+    auto mem = llama_get_memory(g_ctx);
+    int32_t n_prompt_tokens = 0;
+    bool used_multimodal = false;
 
-    int32_t n_prompt_tokens = -llama_tokenize(
-        vocab,
-        prompt_text.c_str(),
-        static_cast<int32_t>(prompt_text.size()),
-        nullptr,
-        0,
-        true,
-        true
-    );
-    if (n_prompt_tokens <= 0) {
-        LOGE("Falha ao calcular tokens do prompt (n_prompt_tokens=%d)", n_prompt_tokens);
-        return -3;
-    }
+    if (!images.empty()) {
+#ifdef NUCLEO_HAS_MTMD
+        if (g_mtmd_ctx == nullptr || !mtmd_support_vision(g_mtmd_ctx)) {
+            LOGE("Imagem enviada sem projetor multimodal (mmproj) ativo");
+            return -10;
+        }
 
-    std::vector<llama_token> prompt_tokens(static_cast<size_t>(n_prompt_tokens));
-    if (llama_tokenize(
+        std::vector<mtmd_bitmap *> owned_bitmaps;
+        owned_bitmaps.reserve(images.size());
+        std::vector<const mtmd_bitmap *> bitmap_ptrs;
+        bitmap_ptrs.reserve(images.size());
+        for (const auto & img : images) {
+            mtmd_bitmap * bmp = mtmd_bitmap_init(
+                static_cast<uint32_t>(img.width),
+                static_cast<uint32_t>(img.height),
+                img.rgb.data()
+            );
+            if (bmp == nullptr) {
+                for (mtmd_bitmap * prev : owned_bitmaps) mtmd_bitmap_free(prev);
+                LOGE("mtmd_bitmap_init falhou para %dx%d", img.width, img.height);
+                return -11;
+            }
+            owned_bitmaps.push_back(bmp);
+            bitmap_ptrs.push_back(bmp);
+        }
+
+        mtmd_input_chunks * chunks = mtmd_input_chunks_init();
+        if (chunks == nullptr) {
+            for (mtmd_bitmap * bmp : owned_bitmaps) mtmd_bitmap_free(bmp);
+            LOGE("mtmd_input_chunks_init retornou nulo");
+            return -11;
+        }
+
+        mtmd_input_text input_text{};
+        input_text.text = prompt_text.c_str();
+        input_text.add_special = true;
+        input_text.parse_special = true;
+
+        const int32_t tok_rc = mtmd_tokenize(
+            g_mtmd_ctx,
+            chunks,
+            &input_text,
+            bitmap_ptrs.data(),
+            bitmap_ptrs.size()
+        );
+        if (tok_rc != 0) {
+            mtmd_input_chunks_free(chunks);
+            for (mtmd_bitmap * bmp : owned_bitmaps) mtmd_bitmap_free(bmp);
+            LOGE("mtmd_tokenize falhou (rc=%d)", tok_rc);
+            return -11;
+        }
+
+        const int32_t total_mm_tokens = static_cast<int32_t>(mtmd_helper_get_n_tokens(chunks));
+        LOGI("Prompt multimodal pronto: imgs=%zu, msgs=%d, template=%s (jinja=%d), chars=%zu, tokens=%d, n_ctx=%d",
+             images.size(),
+             static_cast<int>(msg_count),
+             template_source,
+             use_jinja ? 1 : 0,
+             prompt_text.size(),
+             total_mm_tokens,
+             n_ctx);
+
+        if (total_mm_tokens >= n_ctx - 32) {
+            mtmd_input_chunks_free(chunks);
+            for (mtmd_bitmap * bmp : owned_bitmaps) mtmd_bitmap_free(bmp);
+            LOGE("Prompt multimodal (%d tokens) excede n_ctx=%d", total_mm_tokens, n_ctx);
+            return -12;
+        }
+
+        llama_memory_clear(mem, true);
+        g_cached_tokens.clear();
+        emit_prefill_progress(env, callback, on_prefill_method, 0, total_mm_tokens);
+
+        const auto mm_t0 = std::chrono::steady_clock::now();
+        llama_pos n_past = 0;
+        const int32_t mm_batch = (n_ctx >= 8192) ? 256 : 128;
+        const int32_t eval_rc = mtmd_helper_eval_chunks(
+            g_mtmd_ctx,
+            g_ctx,
+            chunks,
+            0,
+            0,
+            mm_batch,
+            true,
+            &n_past
+        );
+
+        mtmd_input_chunks_free(chunks);
+        for (mtmd_bitmap * bmp : owned_bitmaps) mtmd_bitmap_free(bmp);
+
+        if (eval_rc != 0 || g_cancel_requested.load()) {
+            llama_memory_clear(mem, true);
+            g_cached_tokens.clear();
+            if (g_cancel_requested.load()) {
+                LOGI("Prefill multimodal cancelado pelo usuário");
+                return 0;
+            }
+            LOGE("mtmd_helper_eval_chunks falhou (rc=%d)", eval_rc);
+            return -4;
+        }
+
+        const auto mm_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - mm_t0
+        ).count();
+        n_prompt_tokens = static_cast<int32_t>(n_past);
+        emit_prefill_progress(env, callback, on_prefill_method, n_prompt_tokens, std::max(total_mm_tokens, n_prompt_tokens));
+        LOGI("Prefill multimodal concluído em %lld ms (%d tokens, %.2f tok/s)",
+             static_cast<long long>(mm_ms),
+             n_prompt_tokens,
+             mm_ms > 0 ? (static_cast<double>(n_prompt_tokens) * 1000.0 / static_cast<double>(mm_ms)) : 0.0);
+        used_multimodal = true;
+#else
+        return -10;
+#endif
+    } else {
+        n_prompt_tokens = -llama_tokenize(
             vocab,
             prompt_text.c_str(),
             static_cast<int32_t>(prompt_text.size()),
-            prompt_tokens.data(),
-            n_prompt_tokens,
+            nullptr,
+            0,
             true,
             true
-        ) < 0) {
-        LOGE("Falha na tokenização do prompt");
-        return -3;
-    }
-
-    const int32_t min_gen_reserve = std::clamp<int32_t>(
-        static_cast<int32_t>(max_tokens) / 4,
-        128,
-        std::max<int32_t>(256, n_ctx / 6)
-    );
-    if (n_prompt_tokens >= n_ctx - min_gen_reserve) {
-        // Reserva apenas o necessário para resposta sem desperdiçar metade do contexto
-        const int32_t keep = std::max<int32_t>(128, n_ctx - min_gen_reserve);
-        const int32_t drop_count = std::max<int32_t>(0, n_prompt_tokens - keep);
-        LOGI("Prompt excedeu n_ctx=%d (%d tokens); mantendo %d tokens recentes (removidos %d)",
-             n_ctx, n_prompt_tokens, keep, drop_count);
-        prompt_tokens.erase(prompt_tokens.begin(), prompt_tokens.begin() + drop_count);
-        n_prompt_tokens = static_cast<int32_t>(prompt_tokens.size());
-    }
-
-    // Reaproveita prefixo comum no KV cache (llama_memory_seq_rm) entre mensagens da conversa
-    size_t n_match = 0;
-    const size_t max_common = std::min(g_cached_tokens.size(), prompt_tokens.size());
-    while (n_match < max_common && g_cached_tokens[n_match] == prompt_tokens[n_match]) {
-        ++n_match;
-    }
-    if (n_match > 0 && n_match == prompt_tokens.size()) {
-        // Mantém ao menos 1 token para gerar logits frescos no último passo do prefill
-        --n_match;
-    }
-
-    auto mem = llama_get_memory(g_ctx);
-    if (n_match == 0) {
-        llama_memory_clear(mem, true);
-    } else {
-        if (!llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(n_match), -1)) {
-            LOGI("KV prefix trim indisponível em pos=%zu (modelo híbrido/recorrente); limpando cache", n_match);
-            llama_memory_clear(mem, true);
-            n_match = 0;
-        }
-    }
-    g_cached_tokens.resize(n_match);
-
-    const int32_t tokens_to_eval = n_prompt_tokens - static_cast<int32_t>(n_match);
-    LOGI("Prompt pronto: msgs=%d, template=%s (jinja=%d), think_prefix=%d, chars=%zu, tokens=%d, kv_reuse=%zu, novos=%d, n_ctx=%d",
-         static_cast<int>(msg_count),
-         template_source,
-         use_jinja ? 1 : 0,
-         prompt_opens_think ? 1 : 0,
-         prompt_text.size(),
-         n_prompt_tokens,
-         n_match,
-         tokens_to_eval,
-         n_ctx);
-
-    // Prefill em chunks adaptativos (32 ou 64 tokens para prompts longos) mantendo progresso e cancelamento responsivos
-    const auto prefill_t0 = std::chrono::steady_clock::now();
-    const int32_t chunk_size = (tokens_to_eval > 512) ? 64 : 32;
-    int32_t prefill_processed = 0;
-    if (tokens_to_eval > 0) {
-        emit_prefill_progress(env, callback, on_prefill_method, 0, tokens_to_eval);
-    }
-    for (int32_t offset = static_cast<int32_t>(n_match); offset < n_prompt_tokens; offset += chunk_size) {
-        if (g_cancel_requested.load()) {
-            LOGI("Prefill cancelado em offset=%d/%d", offset, n_prompt_tokens);
-            llama_memory_clear(mem, true);
-            g_cached_tokens.clear();
-            return 0;
-        }
-        const int32_t count = std::min(chunk_size, n_prompt_tokens - offset);
-        llama_batch batch = llama_batch_get_one(prompt_tokens.data() + offset, count);
-        const auto chunk_t0 = std::chrono::steady_clock::now();
-        const int decode_rc = llama_decode(g_ctx, batch);
-        const auto chunk_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - chunk_t0
-        ).count();
-        LOGI("Prefill chunk off=%d cnt=%d %lld ms", offset, count, static_cast<long long>(chunk_ms));
-        if (decode_rc != 0) {
-            LOGE("Erro em llama_decode durante prefill (rc=%d, offset=%d, count=%d)", decode_rc, offset, count);
-            llama_memory_clear(mem, true);
-            g_cached_tokens.clear();
-            return -4;
-        }
-        g_cached_tokens.insert(
-            g_cached_tokens.end(),
-            prompt_tokens.begin() + offset,
-            prompt_tokens.begin() + offset + count
         );
-        prefill_processed += count;
-        emit_prefill_progress(env, callback, on_prefill_method, prefill_processed, tokens_to_eval);
+        if (n_prompt_tokens <= 0) {
+            LOGE("Falha ao calcular tokens do prompt (n_prompt_tokens=%d)", n_prompt_tokens);
+            return -3;
+        }
+
+        std::vector<llama_token> prompt_tokens(static_cast<size_t>(n_prompt_tokens));
+        if (llama_tokenize(
+                vocab,
+                prompt_text.c_str(),
+                static_cast<int32_t>(prompt_text.size()),
+                prompt_tokens.data(),
+                n_prompt_tokens,
+                true,
+                true
+            ) < 0) {
+            LOGE("Falha na tokenização do prompt");
+            return -3;
+        }
+
+        const int32_t min_gen_reserve = std::clamp<int32_t>(
+            static_cast<int32_t>(max_tokens) / 4,
+            128,
+            std::max<int32_t>(256, n_ctx / 6)
+        );
+        if (n_prompt_tokens >= n_ctx - min_gen_reserve) {
+            // Reserva apenas o necessário para resposta sem desperdiçar metade do contexto
+            const int32_t keep = std::max<int32_t>(128, n_ctx - min_gen_reserve);
+            const int32_t drop_count = std::max<int32_t>(0, n_prompt_tokens - keep);
+            LOGI("Prompt excedeu n_ctx=%d (%d tokens); mantendo %d tokens recentes (removidos %d)",
+                 n_ctx, n_prompt_tokens, keep, drop_count);
+            prompt_tokens.erase(prompt_tokens.begin(), prompt_tokens.begin() + drop_count);
+            n_prompt_tokens = static_cast<int32_t>(prompt_tokens.size());
+        }
+
+        // Reaproveita prefixo comum no KV cache (llama_memory_seq_rm) entre mensagens da conversa
+        size_t n_match = 0;
+        const size_t max_common = std::min(g_cached_tokens.size(), prompt_tokens.size());
+        while (n_match < max_common && g_cached_tokens[n_match] == prompt_tokens[n_match]) {
+            ++n_match;
+        }
+        if (n_match > 0 && n_match == prompt_tokens.size()) {
+            // Mantém ao menos 1 token para gerar logits frescos no último passo do prefill
+            --n_match;
+        }
+
+        if (n_match == 0) {
+            llama_memory_clear(mem, true);
+        } else {
+            if (!llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(n_match), -1)) {
+                LOGI("KV prefix trim indisponível em pos=%zu (modelo híbrido/recorrente); limpando cache", n_match);
+                llama_memory_clear(mem, true);
+                n_match = 0;
+            }
+        }
+        g_cached_tokens.resize(n_match);
+
+        const int32_t tokens_to_eval = n_prompt_tokens - static_cast<int32_t>(n_match);
+        LOGI("Prompt pronto: msgs=%d, template=%s (jinja=%d), think_prefix=%d, chars=%zu, tokens=%d, kv_reuse=%zu, novos=%d, n_ctx=%d",
+             static_cast<int>(msg_count),
+             template_source,
+             use_jinja ? 1 : 0,
+             prompt_opens_think ? 1 : 0,
+             prompt_text.size(),
+             n_prompt_tokens,
+             n_match,
+             tokens_to_eval,
+             n_ctx);
+
+        // Prefill em chunks adaptativos (32 ou 64 tokens para prompts longos) mantendo progresso e cancelamento responsivos
+        const auto prefill_t0 = std::chrono::steady_clock::now();
+        const int32_t chunk_size = (tokens_to_eval > 512) ? 64 : 32;
+        int32_t prefill_processed = 0;
+        if (tokens_to_eval > 0) {
+            emit_prefill_progress(env, callback, on_prefill_method, 0, tokens_to_eval);
+        }
+        for (int32_t offset = static_cast<int32_t>(n_match); offset < n_prompt_tokens; offset += chunk_size) {
+            if (g_cancel_requested.load()) {
+                LOGI("Prefill cancelado em offset=%d/%d", offset, n_prompt_tokens);
+                llama_memory_clear(mem, true);
+                g_cached_tokens.clear();
+                return 0;
+            }
+            const int32_t count = std::min(chunk_size, n_prompt_tokens - offset);
+            llama_batch batch = llama_batch_get_one(prompt_tokens.data() + offset, count);
+            const auto chunk_t0 = std::chrono::steady_clock::now();
+            const int decode_rc = llama_decode(g_ctx, batch);
+            const auto chunk_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - chunk_t0
+            ).count();
+            LOGI("Prefill chunk off=%d cnt=%d %lld ms", offset, count, static_cast<long long>(chunk_ms));
+            if (decode_rc != 0) {
+                LOGE("Erro em llama_decode durante prefill (rc=%d, offset=%d, count=%d)", decode_rc, offset, count);
+                llama_memory_clear(mem, true);
+                g_cached_tokens.clear();
+                return -4;
+            }
+            g_cached_tokens.insert(
+                g_cached_tokens.end(),
+                prompt_tokens.begin() + offset,
+                prompt_tokens.begin() + offset + count
+            );
+            prefill_processed += count;
+            emit_prefill_progress(env, callback, on_prefill_method, prefill_processed, tokens_to_eval);
+        }
+        const auto prefill_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - prefill_t0
+        ).count();
+        const double prefill_tps = (prefill_ms > 0)
+            ? (static_cast<double>(tokens_to_eval) * 1000.0 / static_cast<double>(prefill_ms))
+            : 0.0;
+        LOGI("Prefill concluído em %lld ms (%d novos/%d total tokens, %.2f tok/s)",
+             static_cast<long long>(prefill_ms), tokens_to_eval, n_prompt_tokens, prefill_tps);
     }
-    const auto prefill_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - prefill_t0
-    ).count();
-    const double prefill_tps = (prefill_ms > 0)
-        ? (static_cast<double>(tokens_to_eval) * 1000.0 / static_cast<double>(prefill_ms))
-        : 0.0;
-    LOGI("Prefill concluído em %lld ms (%d novos/%d total tokens, %.2f tok/s)",
-         static_cast<long long>(prefill_ms), tokens_to_eval, n_prompt_tokens, prefill_tps);
 
     auto sparams = llama_sampler_chain_default_params();
     llama_sampler * smpl = llama_sampler_chain_init(sparams);
@@ -1464,7 +1792,9 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
             g_cached_tokens.clear();
             break;
         }
-        g_cached_tokens.push_back(new_token);
+        if (!used_multimodal) {
+            g_cached_tokens.push_back(new_token);
+        }
     }
 
     if (!pending_utf8.empty()) {

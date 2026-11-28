@@ -61,9 +61,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.engine.CONTEXT_SIZE_STEPS
 import com.example.engine.FlashAttentionMode
 import com.example.engine.GenerationParameters
 import com.example.engine.KvCacheType
+import com.example.engine.formatContextTokensLabel
 import com.example.ui.viewmodel.NucleoViewModel
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -102,6 +104,11 @@ fun InferenceSettingsScreen(
     }
     var useJinjaTemplate by remember(preferences.useJinjaTemplate) {
         mutableStateOf(preferences.useJinjaTemplate)
+    }
+    var contextLength by remember(preferences.contextLength) {
+        mutableIntStateOf(
+            CONTEXT_SIZE_STEPS.minByOrNull { kotlin.math.abs(it - preferences.contextLength) } ?: 8192
+        )
     }
 
     Column(
@@ -216,6 +223,23 @@ fun InferenceSettingsScreen(
                     }
                 )
 
+                val ctxStepIdx = CONTEXT_SIZE_STEPS.indexOf(contextLength)
+                    .takeIf { it >= 0 } ?: 1
+                AtomicParameterCard(
+                    title = "Janela de contexto (n_ctx)",
+                    valueDisplay = "${formatContextTokensLabel(contextLength)} ($contextLength)",
+                    minLabel = "4K",
+                    maxLabel = "128K",
+                    value = ctxStepIdx.toFloat(),
+                    range = 0f..(CONTEXT_SIZE_STEPS.lastIndex).toFloat(),
+                    tickCount = CONTEXT_SIZE_STEPS.size,
+                    description = "Define o tamanho máximo de contexto (até 128K). Se um envio exceder a janela ou a RAM disponível, o motor adapta o contexto e comprime o chat automaticamente.",
+                    onValueChange = { rawIdx ->
+                        val idx = rawIdx.roundToInt().coerceIn(0, CONTEXT_SIZE_STEPS.lastIndex)
+                        contextLength = CONTEXT_SIZE_STEPS[idx]
+                    }
+                )
+
                 // Card compacto: Template Jinja + Flash Attention
                 EngineExecutionCompactCard(
                     useJinjaTemplate = useJinjaTemplate,
@@ -283,6 +307,7 @@ fun InferenceSettingsScreen(
                             kvTypeV = KvCacheType.F16.id
                             flashAttentionMode = FlashAttentionMode.AUTO.id
                             useJinjaTemplate = true
+                            contextLength = 8192
                             viewModel.restoreAssistantDefaults { restoredPrompt, restoredParams ->
                                 promptText = restoredPrompt
                                 temperature = restoredParams.temperature
@@ -308,7 +333,8 @@ fun InferenceSettingsScreen(
                                 kvCacheTypeK = kvTypeK,
                                 kvCacheTypeV = kvTypeV,
                                 flashAttentionMode = flashAttentionMode,
-                                useJinjaTemplate = useJinjaTemplate
+                                useJinjaTemplate = useJinjaTemplate,
+                                contextLength = contextLength
                             )
                             viewModel.applyPromptAndParameters(
                                 systemPrompt = promptText,

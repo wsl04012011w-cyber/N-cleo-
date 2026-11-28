@@ -66,6 +66,12 @@ interface ModelSlotDao {
     @Query("UPDATE model_slots SET isInstalled = :installed, localFilePath = :localFilePath, downloadedBytes = :downloadedBytes WHERE id = :id")
     suspend fun updateInstallState(id: String, installed: Boolean, localFilePath: String?, downloadedBytes: Long)
 
+    @Query("UPDATE model_slots SET mmprojFilePath = :mmprojFilePath, supportsVision = :supportsVision WHERE id = :id")
+    suspend fun updateMmprojPath(id: String, mmprojFilePath: String?, supportsVision: Boolean)
+
+    @Query("UPDATE model_slots SET mmprojUrl = :mmprojUrl, supportsVision = :supportsVision WHERE id = :id")
+    suspend fun updateMmprojMetadata(id: String, mmprojUrl: String, supportsVision: Boolean)
+
     @Query("SELECT * FROM model_slots WHERE isInstalled = 1 AND localFilePath IS NOT NULL AND localFilePath != '' AND id != :excludeId ORDER BY estimatedRamGb ASC LIMIT 1")
     suspend fun getFirstRealInstalledModel(excludeId: String): ModelSlotEntity?
 

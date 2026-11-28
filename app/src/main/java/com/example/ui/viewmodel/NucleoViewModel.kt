@@ -12,6 +12,8 @@ import com.example.data.local.ModelSlotEntity
 import com.example.data.local.UserPreferences
 import com.example.data.repository.NucleoRepository
 import com.example.engine.ChatAttachment
+import com.example.engine.ContextAdaptationNotice
+import com.example.engine.ContextAdaptationPhase
 import com.example.engine.EngineCapabilities
 import com.example.engine.EngineState
 import com.example.engine.GenerationParameters
@@ -21,6 +23,7 @@ import com.example.ui.theme.AppThemeMode
 import com.example.util.NucleoLogger
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -55,6 +58,7 @@ class NucleoViewModel(
 
     private var activeGenerationJob: Job? = null
     private var preloadJob: Job? = null
+    private var contextNoticeDismissJob: Job? = null
 
     private val _noModelPromptEvent = MutableSharedFlow<Unit>(extraBufferCapacity = 2)
     val noModelPromptEvent: SharedFlow<Unit> = _noModelPromptEvent.asSharedFlow()
@@ -89,13 +93,21 @@ class NucleoViewModel(
     val engineStatus: StateFlow<EngineState> = repository.engineStatus
     val engineCapabilities: EngineCapabilities = repository.engineCapabilities
     val thinkingCapability: StateFlow<ThinkingCapability> = repository.thinkingCapability
+    val visionReady: StateFlow<Boolean> = repository.visionReady
     val downloadStates: StateFlow<Map<String, ModelDownloadState>> = repository.downloadStates
+    val mmprojDownloadStates: StateFlow<Map<String, ModelDownloadState>> = repository.mmprojDownloadStates
 
     private val _selectedThinkingMode = MutableStateFlow("off")
     val selectedThinkingMode: StateFlow<String> = _selectedThinkingMode.asStateFlow()
 
     private val _promptProgress = MutableStateFlow<PromptProcessingProgress?>(null)
     val promptProgress: StateFlow<PromptProcessingProgress?> = _promptProgress.asStateFlow()
+
+    private val _contextAdaptationNotice = MutableStateFlow<ContextAdaptationNotice?>(null)
+    val contextAdaptationNotice: StateFlow<ContextAdaptationNotice?> = _contextAdaptationNotice.asStateFlow()
+
+    private val _pendingEngineReload = MutableStateFlow(false)
+    val pendingEngineReload: StateFlow<Boolean> = _pendingEngineReload.asStateFlow()
 
     val preferences: StateFlow<UserPreferences> = repository.preferencesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserPreferences())
@@ -257,11 +269,15 @@ class NucleoViewModel(
 
     fun selectConversation(conversationId: String) {
         stopGeneration()
+        contextNoticeDismissJob?.cancel()
+        _contextAdaptationNotice.value = null
         _selectedConversationId.value = conversationId
     }
 
     fun startNewChat(withAssistant: AssistantPresetEntity? = null) {
         stopGeneration()
+        contextNoticeDismissJob?.cancel()
+        _contextAdaptationNotice.value = null
         _selectedConversationId.value = null
         viewModelScope.launch {
             val assistant = withAssistant ?: repository.getDefaultAssistant()
@@ -382,6 +398,8 @@ class NucleoViewModel(
                 _pendingAttachments.value = emptyList()
             }
 
+            contextNoticeDismissJob?.cancel()
+            _contextAdaptationNotice.value = null
             _isGenerating.value = true
             _promptProgress.value = null
             var assistantMessageId: String? = null
@@ -443,12 +461,19 @@ class NucleoViewModel(
                     modelSlot = modelSlot,
                     thinkingMode = effectiveThinkingMode
                 ).collect { chunk ->
+                    chunk.contextNotice?.let { notice ->
+                        _contextAdaptationNotice.value = notice
+                        _pendingEngineReload.value = false
+                    }
                     if (chunk.isPrefill) {
                         _promptProgress.value = PromptProcessingProgress(
                             processedTokens = chunk.prefillProcessedTokens,
                             totalTokens = chunk.prefillTotalTokens,
                             phaseLabel = chunk.prefillPhaseLabel
                         )
+                        return@collect
+                    }
+                    if (chunk.contextNotice != null && chunk.deltaText.isEmpty() && !chunk.isFinished) {
                         return@collect
                     }
 
@@ -486,6 +511,20 @@ class NucleoViewModel(
                 }
             } finally {
                 _promptProgress.value = null
+                val currentNotice = _contextAdaptationNotice.value
+                if (currentNotice != null) {
+                    if (currentNotice.phase == ContextAdaptationPhase.ADAPTED ||
+                        currentNotice.phase == ContextAdaptationPhase.COMPRESSED
+                    ) {
+                        contextNoticeDismissJob?.cancel()
+                        contextNoticeDismissJob = viewModelScope.launch {
+                            delay(5000L)
+                            _contextAdaptationNotice.value = null
+                        }
+                    } else {
+                        _contextAdaptationNotice.value = null
+                    }
+                }
                 val id = assistantMessageId
                 if (id != null && accumulated.isNotEmpty()) {
                     repository.updateStreamingAssistantMessage(
@@ -594,6 +633,7 @@ class NucleoViewModel(
     fun selectModelSlot(slotId: String, preload: Boolean = true) {
         preloadJob?.cancel()
         repository.cancelModelPreload()
+        _pendingEngineReload.value = false
         preloadJob = viewModelScope.launch {
             repository.selectModelSlot(slotId)
             if (preload) {
@@ -645,6 +685,28 @@ class NucleoViewModel(
         }
     }
 
+    fun downloadMmproj(slotId: String, customUrl: String? = null) {
+        viewModelScope.launch {
+            repository.downloadMmproj(slotId, customUrl)
+        }
+    }
+
+    fun importLocalMmproj(slotId: String, sourceUri: Uri, onError: (String) -> Unit) {
+        viewModelScope.launch {
+            repository.importLocalMmproj(slotId, sourceUri, onError)
+        }
+    }
+
+    fun cancelMmprojDownload(slotId: String) {
+        repository.cancelMmprojDownload(slotId)
+    }
+
+    fun removeMmproj(slotId: String) {
+        viewModelScope.launch {
+            repository.removeMmproj(slotId)
+        }
+    }
+
     fun uninstallModelSlot(slotId: String) {
         viewModelScope.launch {
             repository.uninstallModelSlot(slotId)
@@ -667,30 +729,48 @@ class NucleoViewModel(
         kvCacheTypeK: String,
         kvCacheTypeV: String,
         flashAttentionMode: String,
-        useJinjaTemplate: Boolean
+        useJinjaTemplate: Boolean,
+        contextLength: Int
     ) {
         val prev = preferences.value
-        val contextChanged = prev.kvCacheTypeK != kvCacheTypeK ||
+        val engineEdited = prev.kvCacheTypeK != kvCacheTypeK ||
             prev.kvCacheTypeV != kvCacheTypeV ||
-            prev.flashAttentionMode != flashAttentionMode
+            prev.flashAttentionMode != flashAttentionMode ||
+            prev.useJinjaTemplate != useJinjaTemplate ||
+            prev.contextLength != contextLength
         viewModelScope.launch {
             repository.setEngineRuntimeSettings(
                 kvCacheTypeK = kvCacheTypeK,
                 kvCacheTypeV = kvCacheTypeV,
                 flashAttentionMode = flashAttentionMode,
-                useJinjaTemplate = useJinjaTemplate
+                useJinjaTemplate = useJinjaTemplate,
+                contextLength = contextLength
             )
-            if (contextChanged && !_isGenerating.value) {
-                val active = repository.getActiveModelSlot()
-                if (active != null) {
-                    preloadJob?.cancel()
-                    repository.cancelModelPreload()
-                    preloadJob = launch {
-                        repository.preloadModelSlot(active.id)
-                    }
-                }
+            if (engineEdited && repository.hasLoadedModel()) {
+                _pendingEngineReload.value = true
             }
         }
+    }
+
+    fun reloadActiveModel() {
+        if (_isGenerating.value) return
+        viewModelScope.launch {
+            val active = repository.getActiveModelSlot()
+            if (active == null) {
+                _pendingEngineReload.value = false
+                return@launch
+            }
+            preloadJob?.cancel()
+            repository.cancelModelPreload()
+            _pendingEngineReload.value = false
+            preloadJob = launch {
+                repository.preloadModelSlot(active.id)
+            }
+        }
+    }
+
+    fun dismissPendingEngineReload() {
+        _pendingEngineReload.value = false
     }
 
     fun clearAllConversations() {
