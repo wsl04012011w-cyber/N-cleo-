@@ -122,6 +122,12 @@ fun InferenceSettingsScreen(
     var useMlock by remember(preferences.useMlock) {
         mutableStateOf(preferences.useMlock)
     }
+    var useMmap by remember(preferences.useMmap) {
+        mutableStateOf(preferences.useMmap)
+    }
+    var backendMode by remember(preferences.backendMode) {
+        mutableStateOf(preferences.backendMode)
+    }
     var streamingUpdateIntervalMs by remember(preferences.streamingUpdateIntervalMs) {
         mutableIntStateOf(preferences.streamingUpdateIntervalMs)
     }
@@ -276,6 +282,13 @@ fun InferenceSettingsScreen(
                     onToggleMlock = { useMlock = it }
                 )
 
+                BackendAndMmapCard(
+                    backendMode = backendMode,
+                    useMmap = useMmap,
+                    onBackendChange = { backendMode = it },
+                    onMmapChange = { useMmap = it }
+                )
+
                 // Card compacto: KV Cache (Type K e Type V em Dropdowns)
                 KvCacheCompactCard(
                     kvTypeK = kvTypeK,
@@ -395,6 +408,8 @@ fun InferenceSettingsScreen(
                             pinBigCoresAffinity = true
                             useExtraBufts = true
                             useMlock = false
+                            useMmap = true
+                            backendMode = "CPU"
                             viewModel.restoreAssistantDefaults { restoredPrompt, restoredParams ->
                                 promptText = restoredPrompt
                                 temperature = restoredParams.temperature
@@ -425,7 +440,9 @@ fun InferenceSettingsScreen(
                                 threadCountOverride = threadCountOverride,
                                 pinBigCoresAffinity = pinBigCoresAffinity,
                                 useExtraBufts = useExtraBufts,
-                                useMlock = useMlock
+                                useMlock = useMlock,
+                                useMmap = useMmap,
+                                backendMode = backendMode
                             )
                             viewModel.applyPromptAndParameters(
                                 systemPrompt = promptText,
@@ -452,6 +469,92 @@ fun InferenceSettingsScreen(
                         Text("Aplicar")
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BackendAndMmapCard(
+    backendMode: String,
+    useMmap: Boolean,
+    onBackendChange: (String) -> Unit,
+    onMmapChange: (Boolean) -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "Backend de inferência",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                listOf("CPU", "GPU").forEach { mode ->
+                    val selected = backendMode == mode
+                    Surface(
+                        onClick = { onBackendChange(mode) },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (selected) MaterialTheme.colorScheme.primaryContainer
+                            else MaterialTheme.colorScheme.surfaceContainerHigh,
+                        border = BorderStroke(
+                            1.dp,
+                            if (selected) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.outlineVariant
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 46.dp)
+                            .testTag("backend_option_${mode.lowercase(Locale.US)}")
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = mode,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer
+                                    else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+            }
+            Text(
+                text = "GPU usa Vulkan quando o APK e o driver do aparelho oferecem suporte. Se a carga pela GPU falhar, o motor tenta CPU.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text(
+                        text = "MMAP",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Mapeia o arquivo do modelo na memória para reduzir cópias durante a carga.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = useMmap,
+                    onCheckedChange = onMmapChange,
+                    modifier = Modifier.testTag("use_mmap_switch")
+                )
             }
         }
     }
