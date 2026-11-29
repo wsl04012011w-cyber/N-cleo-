@@ -25,6 +25,8 @@ data class UserPreferences(
     val pinBigCoresAffinity: Boolean = true,
     val useExtraBufts: Boolean = true,
     val useMlock: Boolean = false,
+    val useMmap: Boolean = true,
+    val backendMode: String = "CPU",
     val streamingUpdateIntervalMs: Int = 1000
 )
 
@@ -43,6 +45,8 @@ class UserPreferencesDataStore(private val context: Context) {
         val PIN_BIG_CORES_AFFINITY = booleanPreferencesKey("pin_big_cores_affinity")
         val USE_EXTRA_BUFTS = booleanPreferencesKey("use_extra_bufts")
         val USE_MLOCK = booleanPreferencesKey("use_mlock")
+        val USE_MMAP = booleanPreferencesKey("use_mmap")
+        val BACKEND_MODE = stringPreferencesKey("backend_mode")
         val STREAMING_UPDATE_INTERVAL_MS = intPreferencesKey("streaming_update_interval_ms")
     }
 
@@ -62,6 +66,8 @@ class UserPreferencesDataStore(private val context: Context) {
             pinBigCoresAffinity = prefs[Keys.PIN_BIG_CORES_AFFINITY] ?: true,
             useExtraBufts = prefs[Keys.USE_EXTRA_BUFTS] ?: true,
             useMlock = prefs[Keys.USE_MLOCK] ?: false,
+            useMmap = prefs[Keys.USE_MMAP] ?: true,
+            backendMode = (prefs[Keys.BACKEND_MODE] ?: "CPU").uppercase().let { if (it == "GPU") "GPU" else "CPU" },
             streamingUpdateIntervalMs = (prefs[Keys.STREAMING_UPDATE_INTERVAL_MS] ?: 1000).coerceIn(100, 10_000)
         )
     }
@@ -93,7 +99,9 @@ class UserPreferencesDataStore(private val context: Context) {
         threadCountOverride: Int = 0,
         pinBigCoresAffinity: Boolean = true,
         useExtraBufts: Boolean = true,
-        useMlock: Boolean = false
+        useMlock: Boolean = false,
+        useMmap: Boolean = true,
+        backendMode: String = "CPU"
     ) {
         context.dataStore.edit { prefs ->
             prefs[Keys.KV_CACHE_TYPE_K] = kvCacheTypeK
@@ -105,6 +113,8 @@ class UserPreferencesDataStore(private val context: Context) {
             prefs[Keys.PIN_BIG_CORES_AFFINITY] = pinBigCoresAffinity
             prefs[Keys.USE_EXTRA_BUFTS] = useExtraBufts
             prefs[Keys.USE_MLOCK] = useMlock
+            prefs[Keys.USE_MMAP] = useMmap
+            prefs[Keys.BACKEND_MODE] = if (backendMode.equals("GPU", ignoreCase = true)) "GPU" else "CPU"
         }
     }
 }
