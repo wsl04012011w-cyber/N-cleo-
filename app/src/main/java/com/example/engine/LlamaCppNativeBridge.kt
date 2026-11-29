@@ -21,7 +21,7 @@ object LlamaCppNativeBridge {
      * Pré-carrega a biblioteca do sistema para que a dependência libOpenCL.so
      * de libnucleo_llama seja resolvida pelo driver do fabricante quando disponível.
      */
-    private val preloadedOpenClDriverPath: String? = preloadVendorOpenClDriver()
+    @Suppress("unused")\n    private val preloadedOpenClDriverPath: String? = preloadVendorOpenClDriver()
 
     private fun preloadVendorOpenClDriver(): String? {
         val isArm64 = Build.SUPPORTED_ABIS.any { it == "arm64-v8a" } ||
@@ -65,7 +65,7 @@ object LlamaCppNativeBridge {
             false
         } else {
             try {
-                // Acesso à propriedade garante que o pré-carregamento ocorreu antes da JNI.\n                @Suppress("UNUSED_VARIABLE")\n                val vendorDriver = preloadedOpenClDriverPath\n                System.loadLibrary("nucleo_llama")
+                System.loadLibrary("nucleo_llama")
                 true
             } catch (t: UnsatisfiedLinkError) {
                 loadErrorMessage = t.message ?: "UnsatisfiedLinkError"
