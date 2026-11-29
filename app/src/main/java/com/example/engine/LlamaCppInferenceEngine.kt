@@ -315,7 +315,9 @@ class LlamaCppInferenceEngine(
                             nCtxRequested = ctxSize,
                             kvTypeK = runtimeConfig.kvCacheTypeK,
                             kvTypeV = runtimeConfig.kvCacheTypeV,
-                            flashAttnMode = runtimeConfig.flashAttentionMode
+                            flashAttnMode = runtimeConfig.flashAttentionMode,
+                            backendMode = runtimeConfig.backendMode,
+                            useMmap = runtimeConfig.useMmap
                         )
                         LlamaCppNativeBridge.drainLogsToLogger()
                         if (loaded) {
@@ -432,7 +434,9 @@ class LlamaCppInferenceEngine(
             isModelAlreadyMapped = alreadyMapped,
             kvK = runtimeConfig.kvCacheTypeK,
             kvV = runtimeConfig.kvCacheTypeV,
-            flashAttnMode = runtimeConfig.flashAttentionMode
+            flashAttnMode = runtimeConfig.flashAttentionMode,
+                            backendMode = runtimeConfig.backendMode,
+                            useMmap = runtimeConfig.useMmap
         )
         NucleoLogger.i(
             "Inference",
@@ -548,7 +552,9 @@ class LlamaCppInferenceEngine(
                         lastLoadedThreads == rc.threadCountOverride &&
                         lastLoadedAffinity == rc.pinBigCoresAffinity &&
                         lastLoadedExtraBufts == rc.useExtraBufts &&
-                        lastLoadedMlock == rc.useMlock
+                        lastLoadedMlock == rc.useMlock &&
+                        lastLoadedUseMmap == rc.useMmap &&
+                        lastLoadedBackendMode == rc.backendMode
                     )
                 if (!alreadyLoaded) {
                     _status.value = EngineState.INITIALIZING
@@ -565,7 +571,9 @@ class LlamaCppInferenceEngine(
                     nCtxRequested = initialCtx,
                     kvTypeK = rc.kvCacheTypeK,
                     kvTypeV = rc.kvCacheTypeV,
-                    flashAttnMode = rc.flashAttentionMode
+                    flashAttnMode = rc.flashAttentionMode,
+                    backendMode = rc.backendMode,
+                    useMmap = rc.useMmap
                 )
                 LlamaCppNativeBridge.drainLogsToLogger()
 
@@ -599,6 +607,8 @@ class LlamaCppInferenceEngine(
                 lastLoadedAffinity = rc.pinBigCoresAffinity
                 lastLoadedExtraBufts = rc.useExtraBufts
                 lastLoadedMlock = rc.useMlock
+                lastLoadedUseMmap = rc.useMmap
+                lastLoadedBackendMode = rc.backendMode
                 refreshCapabilitiesFromNative()
                 val effectiveThinkingMode = resolveEffectiveThinkingMode(
                     request.thinkingMode,
@@ -658,7 +668,9 @@ class LlamaCppInferenceEngine(
                             nCtxRequested = targetAdaptedCtx,
                             kvTypeK = rc.kvCacheTypeK,
                             kvTypeV = rc.kvCacheTypeV,
-                            flashAttnMode = rc.flashAttentionMode
+                            flashAttnMode = rc.flashAttentionMode,
+                    backendMode = rc.backendMode,
+                    useMmap = rc.useMmap
                         )
                         LlamaCppNativeBridge.drainLogsToLogger()
                         if (reconfigured) {
