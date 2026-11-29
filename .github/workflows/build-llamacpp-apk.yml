@@ -109,7 +109,8 @@ jobs:
               SRC="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
               test -d "$SRC/usr/include/CL"
               test -f "$SRC/usr/lib/aarch64-linux-android/libOpenCL.so"
-              cp -a "$SRC/usr/include/CL" /host-sysroot/usr/include/
+              mkdir -p /host-sysroot/usr/include/CL /host-sysroot/usr/lib/aarch64-linux-android
+              cp -a "$SRC/usr/include/CL/." /host-sysroot/usr/include/CL/
               cp -f "$SRC/usr/lib/aarch64-linux-android/libOpenCL.so" /host-sysroot/usr/lib/aarch64-linux-android/
             '
 
