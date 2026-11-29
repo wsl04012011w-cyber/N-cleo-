@@ -558,14 +558,13 @@ class NucleoViewModel(
                 val id = assistantMessageId
                 if (id != null && accumulated.isNotEmpty()) {
                     val finalContent = accumulated.toString()
-                    _streamingAssistantMessage.value = StreamingAssistantMessage(
-                        conversationId = activeConversation.value?.id
-                            ?: _streamingAssistantMessage.value?.conversationId.orEmpty(),
-                        messageId = id,
-                        content = finalContent,
-                        tokensGenerated = lastTokens,
-                        elapsedMs = lastElapsed
-                    )
+                    if (_streamingAssistantMessage.value?.messageId == id) {
+                        _streamingAssistantMessage.value = _streamingAssistantMessage.value?.copy(
+                            content = finalContent,
+                            tokensGenerated = lastTokens,
+                            elapsedMs = lastElapsed
+                        )
+                    }
                     repository.updateStreamingAssistantMessage(
                         messageId = id,
                         content = finalContent,
