@@ -27,8 +27,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
@@ -66,6 +64,7 @@ import com.example.engine.FlashAttentionMode
 import com.example.engine.GenerationParameters
 import com.example.engine.KvCacheType
 import com.example.engine.formatContextTokensLabel
+import com.example.ui.components.NucleoIcons
 import com.example.ui.viewmodel.NucleoViewModel
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -109,6 +108,18 @@ fun InferenceSettingsScreen(
         mutableIntStateOf(
             CONTEXT_SIZE_STEPS.minByOrNull { kotlin.math.abs(it - preferences.contextLength) } ?: 8192
         )
+    }
+    var threadCountOverride by remember(preferences.threadCountOverride) {
+        mutableIntStateOf(preferences.threadCountOverride)
+    }
+    var pinBigCoresAffinity by remember(preferences.pinBigCoresAffinity) {
+        mutableStateOf(preferences.pinBigCoresAffinity)
+    }
+    var useExtraBufts by remember(preferences.useExtraBufts) {
+        mutableStateOf(preferences.useExtraBufts)
+    }
+    var useMlock by remember(preferences.useMlock) {
+        mutableStateOf(preferences.useMlock)
     }
 
     Column(
@@ -240,17 +251,25 @@ fun InferenceSettingsScreen(
                     }
                 )
 
-                // Card compacto: Template Jinja + Flash Attention
+                // Card compacto: Template Jinja + Flash Attention + CPU/KleidiAI/mlock
                 EngineExecutionCompactCard(
                     useJinjaTemplate = useJinjaTemplate,
                     flashAttentionMode = flashAttentionMode,
+                    threadCountOverride = threadCountOverride,
+                    pinBigCoresAffinity = pinBigCoresAffinity,
+                    useExtraBufts = useExtraBufts,
+                    useMlock = useMlock,
                     onToggleJinja = { useJinjaTemplate = it },
                     onSelectFlashAttention = { mode ->
                         flashAttentionMode = mode
                         if (mode == FlashAttentionMode.DISABLED.id && kvTypeV != KvCacheType.F16.id) {
                             kvTypeV = KvCacheType.F16.id
                         }
-                    }
+                    },
+                    onSelectThreadCount = { threadCountOverride = it },
+                    onTogglePinAffinity = { pinBigCoresAffinity = it },
+                    onToggleExtraBufts = { useExtraBufts = it },
+                    onToggleMlock = { useMlock = it }
                 )
 
                 // Card compacto: KV Cache (Type K e Type V em Dropdowns)
@@ -305,9 +324,13 @@ fun InferenceSettingsScreen(
                         onClick = {
                             kvTypeK = KvCacheType.F16.id
                             kvTypeV = KvCacheType.F16.id
-                            flashAttentionMode = FlashAttentionMode.AUTO.id
+                            flashAttentionMode = FlashAttentionMode.ENABLED.id
                             useJinjaTemplate = true
                             contextLength = 8192
+                            threadCountOverride = 0
+                            pinBigCoresAffinity = true
+                            useExtraBufts = true
+                            useMlock = false
                             viewModel.restoreAssistantDefaults { restoredPrompt, restoredParams ->
                                 promptText = restoredPrompt
                                 temperature = restoredParams.temperature
@@ -334,7 +357,11 @@ fun InferenceSettingsScreen(
                                 kvCacheTypeV = kvTypeV,
                                 flashAttentionMode = flashAttentionMode,
                                 useJinjaTemplate = useJinjaTemplate,
-                                contextLength = contextLength
+                                contextLength = contextLength,
+                                threadCountOverride = threadCountOverride,
+                                pinBigCoresAffinity = pinBigCoresAffinity,
+                                useExtraBufts = useExtraBufts,
+                                useMlock = useMlock
                             )
                             viewModel.applyPromptAndParameters(
                                 systemPrompt = promptText,
@@ -370,12 +397,23 @@ fun InferenceSettingsScreen(
 private fun EngineExecutionCompactCard(
     useJinjaTemplate: Boolean,
     flashAttentionMode: String,
+    threadCountOverride: Int,
+    pinBigCoresAffinity: Boolean,
+    useExtraBufts: Boolean,
+    useMlock: Boolean,
     onToggleJinja: (Boolean) -> Unit,
-    onSelectFlashAttention: (String) -> Unit
+    onSelectFlashAttention: (String) -> Unit,
+    onSelectThreadCount: (Int) -> Unit,
+    onTogglePinAffinity: (Boolean) -> Unit,
+    onToggleExtraBufts: (Boolean) -> Unit,
+    onToggleMlock: (Boolean) -> Unit
 ) {
     var faExpanded by remember { mutableStateOf(false) }
+    var threadsExpanded by remember { mutableStateOf(false) }
     val selectedFaLabel = FlashAttentionMode.entries
-        .firstOrNull { it.id == flashAttentionMode }?.label ?: "Auto"
+        .firstOrNull { it.id == flashAttentionMode }?.label ?: "Ativado"
+    val selectedThreadsLabel = if (threadCountOverride <= 0) "Auto (Big)" else "$threadCountOverride threads"
+    val threadOptions = listOf(0, 1, 2, 3, 4, 6, 8)
 
     Surface(
         shape = RoundedCornerShape(18.dp),
@@ -439,7 +477,7 @@ private fun EngineExecutionCompactCard(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "Reduz memória em contextos longos",
+                        text = "Reduz memória e habilita KV V quantizado",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -468,7 +506,7 @@ private fun EngineExecutionCompactCard(
                                 color = MaterialTheme.colorScheme.primary
                             )
                             Icon(
-                                imageVector = if (faExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                imageVector = if (faExpanded) NucleoIcons.ExpandLess else NucleoIcons.ExpandMore,
                                 contentDescription = "Selecionar Flash Attention",
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(18.dp)
@@ -508,6 +546,214 @@ private fun EngineExecutionCompactCard(
                         }
                     }
                 }
+            }
+
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 8.dp),
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp)
+                ) {
+                    Text(
+                        text = "Threads de CPU",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Auto detecta só os núcleos grandes",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Box {
+                    Surface(
+                        onClick = { threadsExpanded = true },
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("threads_dropdown")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = selectedThreadsLabel,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Icon(
+                                imageVector = if (threadsExpanded) NucleoIcons.ExpandLess else NucleoIcons.ExpandMore,
+                                contentDescription = "Selecionar número de threads",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    DropdownMenu(
+                        expanded = threadsExpanded,
+                        onDismissRequest = { threadsExpanded = false }
+                    ) {
+                        threadOptions.forEach { count ->
+                            val isSelected = count == threadCountOverride
+                            val optionLabel = if (count == 0) "Auto (Núcleos grandes)" else "$count threads"
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = optionLabel,
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                                    )
+                                },
+                                trailingIcon = if (isSelected) {
+                                    {
+                                        Icon(
+                                            imageVector = Icons.Filled.Check,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                } else null,
+                                onClick = {
+                                    onSelectThreadCount(count)
+                                    threadsExpanded = false
+                                },
+                                modifier = Modifier.testTag("threads_option_$count")
+                            )
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 8.dp),
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp)
+                ) {
+                    Text(
+                        text = "Afinidade nos núcleos grandes",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Fixa threads de inferência nos cores rápidos",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Switch(
+                    checked = pinBigCoresAffinity,
+                    onCheckedChange = onTogglePinAffinity,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("big_core_affinity_switch")
+                )
+            }
+
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 8.dp),
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp)
+                ) {
+                    Text(
+                        text = "Repack KleidiAI (extra bufts)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Usa kernels otimizados ARM dotprod/FP16",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Switch(
+                    checked = useExtraBufts,
+                    onCheckedChange = onToggleExtraBufts,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("extra_bufts_switch")
+                )
+            }
+
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 8.dp),
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp)
+                ) {
+                    Text(
+                        text = "Bloquear pesos na RAM (mlock)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Desativado por padrão (evita OOM em 6 GB)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Switch(
+                    checked = useMlock,
+                    onCheckedChange = onToggleMlock,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("mlock_switch")
+                )
             }
         }
     }
@@ -628,7 +874,7 @@ private fun KvTypeDropdownField(
                     )
                 }
                 Icon(
-                    imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                    imageVector = if (expanded) NucleoIcons.ExpandLess else NucleoIcons.ExpandMore,
                     contentDescription = "Selecionar $label",
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(20.dp)

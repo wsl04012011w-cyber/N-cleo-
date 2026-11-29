@@ -38,24 +38,10 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.Lightbulb
-import androidx.compose.material.icons.filled.Memory
-import androidx.compose.material.icons.filled.MoreHoriz
-import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.Tune
-import androidx.compose.material.icons.outlined.Description
-import androidx.compose.material.icons.outlined.Image
-import androidx.compose.material.icons.outlined.Lightbulb
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -307,7 +293,7 @@ fun AtomicTopBar(
                 )
                 Spacer(modifier = Modifier.width(4.dp))
                 Icon(
-                    imageVector = Icons.Filled.ExpandMore,
+                    imageVector = NucleoIcons.ExpandMore,
                     contentDescription = "Selecionar modelo",
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(18.dp)
@@ -329,7 +315,7 @@ fun AtomicTopBar(
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
-                        imageVector = Icons.Filled.Tune,
+                        imageVector = NucleoIcons.Tune,
                         contentDescription = "Ajustes de inferência",
                         tint = MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.size(20.dp)
@@ -422,7 +408,7 @@ fun AtomicEmptyState(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
-                        imageVector = Icons.Filled.Psychology,
+                        imageVector = NucleoIcons.Psychology,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(15.dp)
@@ -529,7 +515,7 @@ fun AtomicMessageItem(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
-                                    imageVector = Icons.Outlined.Description,
+                                    imageVector = NucleoIcons.Description,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.size(14.dp)
@@ -596,7 +582,7 @@ fun AtomicMessageItem(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
-                        imageVector = Icons.Filled.Lightbulb,
+                        imageVector = NucleoIcons.Lightbulb,
                         contentDescription = null,
                         tint = if (split.isThinkingInProgress && isCurrentlyStreaming) {
                             MaterialTheme.colorScheme.primary
@@ -613,7 +599,7 @@ fun AtomicMessageItem(
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Icon(
-                        imageVector = if (expandedDetails) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                        imageVector = if (expandedDetails) NucleoIcons.ExpandLess else NucleoIcons.ExpandMore,
                         contentDescription = "Alternar detalhes",
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(18.dp)
@@ -749,7 +735,7 @@ fun AtomicMessageItem(
                         modifier = Modifier.size(34.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Filled.ContentCopy,
+                            imageVector = NucleoIcons.ContentCopy,
                             contentDescription = "Copiar mensagem",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(15.dp)
@@ -881,7 +867,7 @@ fun AtomicChatInputBar(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
-                                    imageVector = if (attachment.isImage) Icons.Outlined.Image else Icons.Outlined.Description,
+                                    imageVector = if (attachment.isImage) NucleoIcons.Image else NucleoIcons.Description,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.size(15.dp)
@@ -984,7 +970,7 @@ fun AtomicChatInputBar(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
-                                imageVector = Icons.Filled.Stop,
+                                imageVector = NucleoIcons.Stop,
                                 contentDescription = "Parar geração",
                                 tint = MaterialTheme.colorScheme.onPrimary,
                                 modifier = Modifier.size(18.dp)
@@ -1005,7 +991,7 @@ fun AtomicChatInputBar(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
-                                imageVector = Icons.Filled.ArrowUpward,
+                                imageVector = NucleoIcons.ArrowUpward,
                                 contentDescription = "Enviar mensagem",
                                 tint = if (canSend) MaterialTheme.colorScheme.onPrimary
                                 else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1036,7 +1022,7 @@ private fun ThinkingModeBulbButton(
                 .testTag("thinking_mode_button")
         ) {
             Icon(
-                imageVector = Icons.Outlined.Lightbulb,
+                imageVector = NucleoIcons.LightbulbOutlined,
                 contentDescription = "Pensamento não suportado pelo modelo",
                 tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
             )
@@ -1088,7 +1074,7 @@ private fun ThinkingModeBulbButton(
                 horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 Icon(
-                    imageVector = if (isEnabled) Icons.Filled.Lightbulb else Icons.Outlined.Lightbulb,
+                    imageVector = if (isEnabled) NucleoIcons.Lightbulb else NucleoIcons.LightbulbOutlined,
                     contentDescription = if (isEnabled) "Pensamento ativo" else "Pensamento desativado",
                     tint = activeTint,
                     modifier = Modifier.size(20.dp)
@@ -1212,13 +1198,13 @@ fun AtomicDrawerContent(
         Spacer(modifier = Modifier.height(10.dp))
 
         DrawerActionRow(
-            icon = Icons.Filled.Psychology,
+            icon = NucleoIcons.Psychology,
             label = "Assistentes & Prompts",
             testTag = "drawer_assistants_button",
             onClick = onOpenAssistants
         )
         DrawerActionRow(
-            icon = Icons.Filled.Memory,
+            icon = NucleoIcons.Memory,
             label = "Modelos",
             testTag = "drawer_models_button",
             onClick = onOpenModels
@@ -1285,7 +1271,7 @@ fun AtomicDrawerContent(
                                     modifier = Modifier.size(28.dp)
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Filled.MoreHoriz,
+                                        imageVector = NucleoIcons.MoreHoriz,
                                         contentDescription = "Opções da conversa",
                                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.size(18.dp)
@@ -1384,7 +1370,7 @@ fun EngineReloadNoticeBanner(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Icon(
-                imageVector = Icons.Filled.Tune,
+                imageVector = NucleoIcons.Tune,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.size(18.dp)
@@ -1463,7 +1449,7 @@ fun ContextAdaptationBanner(
             ) {
                 if (isSuccess) {
                     Icon(
-                        imageVector = Icons.Filled.CheckCircle,
+                        imageVector = NucleoIcons.CheckCircle,
                         contentDescription = null,
                         tint = fgColor,
                         modifier = Modifier.size(16.dp)

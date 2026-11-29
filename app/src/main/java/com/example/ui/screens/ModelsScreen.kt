@@ -36,18 +36,9 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.outlined.CloudDownload
-import androidx.compose.material.icons.outlined.FolderOpen
-import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -87,6 +78,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ui.components.NucleoIcons
 import com.example.data.download.DownloadStatus
 import com.example.data.download.ModelDownloadState
 import com.example.data.local.ModelSlotEntity
@@ -514,7 +506,7 @@ private fun AtomicModelCard(
                         modifier = Modifier.weight(1f)
                     ) {
                         Icon(
-                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                            imageVector = NucleoIcons.OpenInNew,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(14.dp)
@@ -533,7 +525,7 @@ private fun AtomicModelCard(
                         modifier = Modifier.size(28.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Filled.ContentCopy,
+                            imageVector = NucleoIcons.ContentCopy,
                             contentDescription = "Copiar link GGUF",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(14.dp)
@@ -551,7 +543,7 @@ private fun AtomicModelCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
-                        imageVector = Icons.Outlined.FolderOpen,
+                        imageVector = NucleoIcons.FolderOpen,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(14.dp)
@@ -690,7 +682,7 @@ private fun AtomicModelCard(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Outlined.Image,
+                                    imageVector = NucleoIcons.Image,
                                     contentDescription = null,
                                     tint = if (hasMmproj) TagGreenFg else MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.size(16.dp)
@@ -712,7 +704,7 @@ private fun AtomicModelCard(
                                 ) {
                                     if (hasMmproj) {
                                         Icon(
-                                            imageVector = Icons.Filled.CheckCircle,
+                                            imageVector = NucleoIcons.CheckCircle,
                                             contentDescription = null,
                                             tint = TagGreenFg,
                                             modifier = Modifier.size(12.dp)
@@ -812,7 +804,7 @@ private fun AtomicModelCard(
                                                 .testTag("download_mmproj_${slot.id}")
                                         ) {
                                             Icon(
-                                                imageVector = Icons.Filled.Download,
+                                                imageVector = NucleoIcons.Download,
                                                 contentDescription = null,
                                                 modifier = Modifier.size(16.dp)
                                             )
@@ -828,7 +820,7 @@ private fun AtomicModelCard(
                                             .testTag("import_mmproj_${slot.id}")
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Outlined.FolderOpen,
+                                            imageVector = NucleoIcons.FolderOpen,
                                             contentDescription = null,
                                             modifier = Modifier.size(16.dp)
                                         )
@@ -844,7 +836,7 @@ private fun AtomicModelCard(
                                                 .testTag("link_mmproj_${slot.id}")
                                         ) {
                                             Icon(
-                                                imageVector = Icons.Filled.Link,
+                                                imageVector = NucleoIcons.Link,
                                                 contentDescription = null,
                                                 modifier = Modifier.size(16.dp)
                                             )
@@ -920,7 +912,7 @@ private fun AtomicModelCard(
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
-                                        imageVector = Icons.Filled.Download,
+                                        imageVector = NucleoIcons.Download,
                                         contentDescription = "Baixar arquivo GGUF real",
                                         tint = MaterialTheme.colorScheme.onSurface,
                                         modifier = Modifier.size(20.dp)
@@ -939,7 +931,7 @@ private fun AtomicModelCard(
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
-                                        imageVector = Icons.Filled.DeleteOutline,
+                                        imageVector = NucleoIcons.DeleteOutline,
                                         contentDescription = "Remover modelo",
                                         tint = TagRed,
                                         modifier = Modifier.size(20.dp)
@@ -1054,7 +1046,7 @@ private fun AddModelSourceBottomSheet(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
-                                imageVector = Icons.Outlined.FolderOpen,
+                                imageVector = NucleoIcons.FolderOpen,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.size(20.dp)
@@ -1098,7 +1090,7 @@ private fun AddModelSourceBottomSheet(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
-                                imageVector = Icons.Outlined.CloudDownload,
+                                imageVector = NucleoIcons.CloudDownload,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.size(20.dp)

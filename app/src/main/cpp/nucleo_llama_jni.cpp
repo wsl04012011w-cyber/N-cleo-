@@ -8,11 +8,13 @@
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
 #include <fstream>
 #include <mutex>
+#include <sched.h>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -95,8 +97,24 @@ std::string g_loaded_model_path;
 int32_t g_loaded_ctx_size = 0;
 std::string g_loaded_kv_type_k = "F16";
 std::string g_loaded_kv_type_v = "F16";
-std::string g_loaded_fa_mode = "AUTO";
+std::string g_loaded_fa_mode = "ENABLED";
+bool g_loaded_extra_bufts = true;
+bool g_loaded_mlock = false;
+int32_t g_loaded_threads = 0;
+bool g_loaded_affinity = true;
 std::vector<llama_token> g_cached_tokens;
+
+llama_sampler * g_cached_sampler = nullptr;
+int32_t g_sampler_n_vocab = -1;
+float g_sampler_temp = -1.0f;
+float g_sampler_top_p = -1.0f;
+int32_t g_sampler_top_k = -1;
+float g_sampler_repeat_penalty = -1.0f;
+
+#ifdef NUCLEO_HAS_LLAMA_COMMON
+decltype(common_chat_templates_init(nullptr, "")) g_cached_chat_templates{nullptr};
+#endif
+
 #ifdef NUCLEO_HAS_MTMD
 mtmd_context * g_mtmd_ctx = nullptr;
 std::string g_loaded_mmproj_path;
@@ -104,10 +122,47 @@ std::string g_loaded_mmproj_path;
 std::atomic<bool> g_cancel_requested{false};
 std::atomic<bool> g_backend_initialized{false};
 
+int get_env_int(const char * name, int default_val) {
+    const char * raw = std::getenv(name);
+    if (raw == nullptr || raw[0] == '\0') return default_val;
+    char * endptr = nullptr;
+    const long val = std::strtol(raw, &endptr, 10);
+    if (endptr == raw) return default_val;
+    return static_cast<int>(val);
+}
+
+bool get_env_bool(const char * name, bool default_val) {
+    const char * raw = std::getenv(name);
+    if (raw == nullptr || raw[0] == '\0') return default_val;
+    if (raw[0] == '1' || raw[0] == 't' || raw[0] == 'T' || raw[0] == 'y' || raw[0] == 'Y') return true;
+    if (raw[0] == '0' || raw[0] == 'f' || raw[0] == 'F' || raw[0] == 'n' || raw[0] == 'N') return false;
+    return default_val;
+}
+
+void log_arm64_cpuinfo_features() {
+    std::ifstream cpuinfo("/proc/cpuinfo");
+    if (!cpuinfo.is_open()) return;
+    std::string line;
+    while (std::getline(cpuinfo, line)) {
+        if (line.rfind("Features", 0) == 0 || line.rfind("features", 0) == 0) {
+            const bool has_asimddp = (line.find("asimddp") != std::string::npos);
+            const bool has_fp16 = (line.find("asimdhp") != std::string::npos) ||
+                                  (line.find("fphp") != std::string::npos);
+            LOGI("CPU /proc/cpuinfo check: asimddp=%d, asimdhp/fphp=%d", has_asimddp ? 1 : 0, has_fp16 ? 1 : 0);
+            if (!has_asimddp || !has_fp16) {
+                LOGE("AVISO: CPU atual sem suporte completo ARMv8.2 (asimddp=%d, fp16=%d)",
+                     has_asimddp ? 1 : 0, has_fp16 ? 1 : 0);
+            }
+            return;
+        }
+    }
+}
+
 void ensure_backend_init() {
     bool expected = false;
     if (g_backend_initialized.compare_exchange_strong(expected, true)) {
         llama_log_set(nucleo_llama_log_callback, nullptr);
+        log_arm64_cpuinfo_features();
         llama_backend_init();
         const char * sys_info = llama_print_system_info();
         const std::string info_str = sys_info != nullptr ? sys_info : "";
@@ -127,6 +182,18 @@ void ensure_backend_init() {
     }
 }
 
+void free_cached_sampler_locked() {
+    if (g_cached_sampler != nullptr) {
+        llama_sampler_free(g_cached_sampler);
+        g_cached_sampler = nullptr;
+    }
+    g_sampler_n_vocab = -1;
+    g_sampler_temp = -1.0f;
+    g_sampler_top_p = -1.0f;
+    g_sampler_top_k = -1;
+    g_sampler_repeat_penalty = -1.0f;
+}
+
 #ifdef NUCLEO_HAS_MTMD
 void free_mmproj_locked() {
     if (g_mtmd_ctx != nullptr) {
@@ -141,6 +208,10 @@ void unload_locked() {
 #ifdef NUCLEO_HAS_MTMD
     free_mmproj_locked();
 #endif
+#ifdef NUCLEO_HAS_LLAMA_COMMON
+    g_cached_chat_templates.reset();
+#endif
+    free_cached_sampler_locked();
     if (g_ctx != nullptr) {
         llama_free(g_ctx);
         g_ctx = nullptr;
@@ -153,7 +224,11 @@ void unload_locked() {
     g_loaded_ctx_size = 0;
     g_loaded_kv_type_k = "F16";
     g_loaded_kv_type_v = "F16";
-    g_loaded_fa_mode = "AUTO";
+    g_loaded_fa_mode = "ENABLED";
+    g_loaded_extra_bufts = true;
+    g_loaded_mlock = false;
+    g_loaded_threads = 0;
+    g_loaded_affinity = true;
     g_cached_tokens.clear();
 }
 
@@ -173,12 +248,12 @@ uint64_t get_mem_available_bytes() {
     return 0;
 }
 
-int detect_big_core_count() {
+std::vector<int> detect_big_core_ids() {
     const int hw_cores = static_cast<int>(std::thread::hardware_concurrency());
-    if (hw_cores <= 0) return 4;
+    if (hw_cores <= 0) return {0, 1, 2, 3};
 
-    std::vector<long long> max_freqs;
-    max_freqs.reserve(static_cast<size_t>(hw_cores));
+    std::vector<std::pair<int, long long>> freqs;
+    freqs.reserve(static_cast<size_t>(hw_cores));
     long long global_max = 0;
     for (int cpu = 0; cpu < hw_cores; ++cpu) {
         char path[128];
@@ -186,32 +261,93 @@ int detect_big_core_count() {
         std::ifstream f(path);
         long long freq = 0;
         if (f.is_open() && (f >> freq) && freq > 0) {
-            max_freqs.push_back(freq);
+            freqs.emplace_back(cpu, freq);
             if (freq > global_max) global_max = freq;
         }
     }
 
-    if (global_max > 0 && !max_freqs.empty()) {
-        int big_count = 0;
+    std::vector<int> big_ids;
+    if (global_max > 0 && !freqs.empty()) {
         const long long threshold = (global_max * 85) / 100;
-        for (long long freq : max_freqs) {
-            if (freq >= threshold) ++big_count;
+        for (const auto & item : freqs) {
+            if (item.second >= threshold) {
+                big_ids.push_back(item.first);
+            }
         }
-        if (big_count >= 2) {
-            return std::clamp(big_count, 2, 4);
+        if (big_ids.size() >= 2) {
+            return big_ids;
         }
     }
-    // Em SoCs Android big.LITTLE (ex.: 4x A78 + 4x A55), limita aos 4 núcleos grandes.
-    return std::clamp(hw_cores / 2, 2, 4);
+
+    // Fallback big.LITTLE típico (ex.: CPUs 4..7 em SoC 4+4)
+    const int big_count = std::clamp(hw_cores / 2, 2, 4);
+    big_ids.clear();
+    for (int cpu = std::max(0, hw_cores - big_count); cpu < hw_cores; ++cpu) {
+        big_ids.push_back(cpu);
+    }
+    return big_ids;
+}
+
+int detect_big_core_count() {
+    return std::clamp(static_cast<int>(detect_big_core_ids().size()), 2, 4);
+}
+
+int resolve_thread_count() {
+    const int hw_cores = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+    const int override_threads = get_env_int("NUCLEO_THREADS", 0);
+    if (override_threads > 0) {
+        return std::clamp(override_threads, 1, hw_cores);
+    }
+    return detect_big_core_count();
 }
 
 int recommended_decode_threads() {
-    return detect_big_core_count();
+    return resolve_thread_count();
 }
 
 int recommended_prefill_threads() {
-    return detect_big_core_count();
+    return resolve_thread_count();
 }
+
+class BigCoreAffinityGuard {
+public:
+    BigCoreAffinityGuard(bool enabled, int requested_threads) {
+        if (!enabled) return;
+        const std::vector<int> big_ids = detect_big_core_ids();
+        if (big_ids.empty() || requested_threads > static_cast<int>(big_ids.size())) {
+            return;
+        }
+        CPU_ZERO(&prev_mask_);
+        if (sched_getaffinity(0, sizeof(cpu_set_t), &prev_mask_) != 0) {
+            return;
+        }
+        cpu_set_t big_mask;
+        CPU_ZERO(&big_mask);
+        for (int cpu : big_ids) {
+            if (cpu >= 0 && cpu < CPU_SETSIZE) {
+                CPU_SET(cpu, &big_mask);
+            }
+        }
+        if (sched_setaffinity(0, sizeof(cpu_set_t), &big_mask) == 0) {
+            active_ = true;
+            pinned_count_ = static_cast<int>(big_ids.size());
+        }
+    }
+
+    ~BigCoreAffinityGuard() {
+        if (active_) {
+            sched_setaffinity(0, sizeof(cpu_set_t), &prev_mask_);
+        }
+    }
+
+    bool is_active() const { return active_; }
+    int pinned_count() const { return pinned_count_; }
+
+private:
+    cpu_set_t prev_mask_{};
+    bool active_ = false;
+    int pinned_count_ = 0;
+};
 
 bool verify_gguf_file(const std::string & path, uint64_t & out_size_bytes) {
     out_size_bytes = 0;
@@ -321,12 +457,17 @@ bool nucleo_load_progress_callback(float progress, void * user_data) {
 }
 
 template <typename ModelParams>
-void configure_model_load_params(ModelParams & mparams, LoadProgressState & progress_state, bool enable_extra_bufts) {
+void configure_model_load_params(
+    ModelParams & mparams,
+    LoadProgressState & progress_state,
+    bool enable_extra_bufts,
+    bool enable_mlock
+) {
     if constexpr (has_use_mmap<ModelParams>::value) {
         mparams.use_mmap = true;
     }
     if constexpr (has_use_mlock<ModelParams>::value) {
-        mparams.use_mlock = false;
+        mparams.use_mlock = enable_mlock;
     }
     if constexpr (has_use_extra_bufts<ModelParams>::value) {
         mparams.use_extra_bufts = enable_extra_bufts;
@@ -336,7 +477,8 @@ void configure_model_load_params(ModelParams & mparams, LoadProgressState & prog
         mparams.progress_callback_user_data = &progress_state;
     }
     LOGI(
-        "configure_model_load_params: mmap=1, mlock=0, has_extra_bufts=%d, use_extra_bufts=%d, has_progress_cb=%d",
+        "configure_model_load_params: mmap=1, mlock=%d, has_extra_bufts=%d, use_extra_bufts=%d, has_progress_cb=%d",
+        enable_mlock ? 1 : 0,
         has_use_extra_bufts<ModelParams>::value ? 1 : 0,
         enable_extra_bufts ? 1 : 0,
         has_progress_callback<ModelParams>::value ? 1 : 0
@@ -591,14 +733,20 @@ size_t valid_utf8_prefix_len(const std::string & s) {
     return i;
 }
 
-bool emit_bytes_to_callback(JNIEnv * env, jobject callback, jmethodID on_token_method, const std::string & chunk) {
-    if (chunk.empty()) return true;
-    jbyteArray arr = env->NewByteArray(static_cast<jsize>(chunk.size()));
+bool emit_bytes_span_to_callback(
+    JNIEnv * env,
+    jobject callback,
+    jmethodID on_token_method,
+    const char * data,
+    size_t len
+) {
+    if (len == 0 || data == nullptr) return true;
+    jbyteArray arr = env->NewByteArray(static_cast<jsize>(len));
     if (arr == nullptr) {
-        LOGE("Falha ao alocar jbyteArray de %zu bytes", chunk.size());
+        LOGE("Falha ao alocar jbyteArray de %zu bytes", len);
         return false;
     }
-    env->SetByteArrayRegion(arr, 0, static_cast<jsize>(chunk.size()), reinterpret_cast<const jbyte *>(chunk.data()));
+    env->SetByteArrayRegion(arr, 0, static_cast<jsize>(len), reinterpret_cast<const jbyte *>(data));
     env->CallVoidMethod(callback, on_token_method, arr);
     env->DeleteLocalRef(arr);
     if (env->ExceptionCheck()) {
@@ -608,6 +756,10 @@ bool emit_bytes_to_callback(JNIEnv * env, jobject callback, jmethodID on_token_m
         return false;
     }
     return true;
+}
+
+bool emit_bytes_to_callback(JNIEnv * env, jobject callback, jmethodID on_token_method, const std::string & chunk) {
+    return emit_bytes_span_to_callback(env, callback, on_token_method, chunk.data(), chunk.size());
 }
 
 bool emit_prefill_progress(
@@ -969,13 +1121,21 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
     std::string kv_k_label = normalize_kv_label(jstring_to_std(env, jkv_type_k));
     std::string kv_v_label = normalize_kv_label(jstring_to_std(env, jkv_type_v));
     std::string fa_label = normalize_fa_label(jstring_to_std(env, jfa_mode), kv_v_label);
+    const int32_t resolved_threads = resolve_thread_count();
+    const bool pin_affinity = get_env_bool("NUCLEO_AFFINITY", true);
+    const bool allow_extra_bufts = get_env_bool("NUCLEO_EXTRA_BUFTS", true);
+    const bool use_mlock = get_env_bool("NUCLEO_USE_MLOCK", false);
 
     if (g_model != nullptr && g_ctx != nullptr &&
         g_loaded_model_path == model_path &&
         g_loaded_ctx_size == target_ctx &&
         g_loaded_kv_type_k == kv_k_label &&
         g_loaded_kv_type_v == kv_v_label &&
-        g_loaded_fa_mode == fa_label) {
+        g_loaded_fa_mode == fa_label &&
+        g_loaded_threads == resolved_threads &&
+        g_loaded_affinity == pin_affinity &&
+        g_loaded_extra_bufts == allow_extra_bufts &&
+        g_loaded_mlock == use_mlock) {
 #ifdef NUCLEO_HAS_MTMD
         if (g_loaded_mmproj_path != mmproj_path) {
             if (!mmproj_path.empty()) {
@@ -985,22 +1145,30 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
             }
         }
 #endif
-        LOGI("nativeLoadModel: reutilizando modelo já em memória (%s, n_ctx=%d, kv=%s/%s, fa=%s, mmproj=%s)",
+        LOGI("nativeLoadModel: reutilizando modelo já em memória (%s, n_ctx=%d, kv=%s/%s, fa=%s, threads=%d, affinity=%d, extra_bufts=%d, mlock=%d, mmproj=%s)",
              model_path.c_str(), target_ctx, kv_k_label.c_str(), kv_v_label.c_str(), fa_label.c_str(),
+             resolved_threads, pin_affinity ? 1 : 0, allow_extra_bufts ? 1 : 0, use_mlock ? 1 : 0,
              mmproj_path.empty() ? "none" : mmproj_path.c_str());
         return JNI_TRUE;
     }
 
-    const bool can_reuse_loaded_weights = (g_model != nullptr && g_loaded_model_path == model_path);
+    const bool can_reuse_loaded_weights = (
+        g_model != nullptr &&
+        g_loaded_model_path == model_path &&
+        g_loaded_extra_bufts == allow_extra_bufts &&
+        g_loaded_mlock == use_mlock
+    );
     const auto load_t0 = std::chrono::steady_clock::now();
+    bool active_extra_bufts = g_loaded_extra_bufts;
 
     if (can_reuse_loaded_weights) {
-        LOGI("nativeLoadModel: reconfigurando contexto em memória (%s, n_ctx %d->%d, kv %s/%s->%s/%s, fa %s->%s)",
+        LOGI("nativeLoadModel: reconfigurando contexto em memória (%s, n_ctx %d->%d, kv %s/%s->%s/%s, fa %s->%s, threads=%d)",
              model_path.c_str(),
              g_loaded_ctx_size, target_ctx,
              g_loaded_kv_type_k.c_str(), g_loaded_kv_type_v.c_str(),
              kv_k_label.c_str(), kv_v_label.c_str(),
-             g_loaded_fa_mode.c_str(), fa_label.c_str());
+             g_loaded_fa_mode.c_str(), fa_label.c_str(),
+             resolved_threads);
         if (g_ctx != nullptr) {
             llama_free(g_ctx);
             g_ctx = nullptr;
@@ -1018,29 +1186,33 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
         const uint64_t mem_avail_bytes = get_mem_available_bytes();
         const double model_mb = static_cast<double>(file_size_bytes) / (1024.0 * 1024.0);
         const double mem_avail_mb = static_cast<double>(mem_avail_bytes) / (1024.0 * 1024.0);
-        // Com -O3 + dotprod/fp16, repack KleidiAI é rápido; só desativa se a RAM livre estiver abaixo de modelo + 256 MB.
-        bool use_extra_bufts = (mem_avail_bytes == 0) || (mem_avail_bytes >= file_size_bytes + 256ULL * 1024ULL * 1024ULL);
+        // Com -O3 + dotprod/fp16 + KleidiAI, repack KleidiAI é rápido quando habilitado; recua em baixa RAM se necessário.
+        bool use_extra_bufts = allow_extra_bufts &&
+            ((mem_avail_bytes == 0) || (mem_avail_bytes >= file_size_bytes + 256ULL * 1024ULL * 1024ULL));
 
-        LOGI("nativeLoadModel: iniciando carga de %s (%.1f MB), mem_avail=%.1f MB, extra_bufts=%d, n_ctx=%d, kv=%s/%s, fa=%s",
+        LOGI("nativeLoadModel: iniciando carga de %s (%.1f MB), mem_avail=%.1f MB, extra_bufts=%d (req=%d), mlock=%d, n_ctx=%d, kv=%s/%s, fa=%s, threads=%d",
              model_path.c_str(),
              model_mb,
              mem_avail_mb,
              use_extra_bufts ? 1 : 0,
+             allow_extra_bufts ? 1 : 0,
+             use_mlock ? 1 : 0,
              target_ctx,
              kv_k_label.c_str(),
              kv_v_label.c_str(),
-             fa_label.c_str());
+             fa_label.c_str(),
+             resolved_threads);
 
         LoadProgressState progress_state{};
         llama_model_params mparams = llama_model_default_params();
-        configure_model_load_params(mparams, progress_state, use_extra_bufts);
+        configure_model_load_params(mparams, progress_state, use_extra_bufts, use_mlock);
         mparams.n_gpu_layers = llama_supports_gpu_offload() ? 99 : 0;
 
         g_model = llama_model_load_from_file(model_path.c_str(), mparams);
         if (g_model == nullptr && use_extra_bufts && !g_cancel_requested.load()) {
             LOGI("Carga com extra_bufts falhou; tentando novamente em modo low-RAM (use_extra_bufts=0)...");
             progress_state.last_pct = -1;
-            configure_model_load_params(mparams, progress_state, false);
+            configure_model_load_params(mparams, progress_state, false, use_mlock);
             g_model = llama_model_load_from_file(model_path.c_str(), mparams);
             use_extra_bufts = false;
         }
@@ -1052,17 +1224,22 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
             }
             return JNI_FALSE;
         }
+        active_extra_bufts = use_extra_bufts;
 
         const auto load_t1 = std::chrono::steady_clock::now();
         const auto load_ms = std::chrono::duration_cast<std::chrono::milliseconds>(load_t1 - load_t0).count();
-        LOGI("llama_model_load_from_file concluído em %lld ms (extra_bufts=%d)",
-             static_cast<long long>(load_ms), use_extra_bufts ? 1 : 0);
+        LOGI("llama_model_load_from_file concluído em %lld ms (extra_bufts=%d, mlock=%d)",
+             static_cast<long long>(load_ms), active_extra_bufts ? 1 : 0, use_mlock ? 1 : 0);
 
         if (g_cancel_requested.load()) {
             LOGI("Carga abortada por cancelamento do usuário");
             unload_locked();
             return JNI_FALSE;
         }
+
+#ifdef NUCLEO_HAS_LLAMA_COMMON
+        g_cached_chat_templates = common_chat_templates_init(g_model, "");
+#endif
     }
 
     const auto ctx_t0 = std::chrono::steady_clock::now();
@@ -1070,11 +1247,12 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = static_cast<uint32_t>(effective_ctx);
     cparams.n_batch = 512;
-    cparams.n_ubatch = 256;
-    cparams.n_threads = recommended_decode_threads();
-    cparams.n_threads_batch = recommended_prefill_threads();
+    cparams.n_ubatch = 512;
+    cparams.n_threads = resolved_threads;
+    cparams.n_threads_batch = resolved_threads;
     configure_context_params(cparams, kv_k_label, kv_v_label, fa_label);
 
+    BigCoreAffinityGuard affinity_guard(pin_affinity, resolved_threads);
     g_ctx = llama_init_from_model(g_model, cparams);
     while (g_ctx == nullptr && effective_ctx > 4096) {
         const int32_t fallback_ctx = std::max<int32_t>(4096, effective_ctx / 2);
@@ -1083,12 +1261,12 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
         cparams.n_ctx = static_cast<uint32_t>(effective_ctx);
         g_ctx = llama_init_from_model(g_model, cparams);
     }
-    if (g_ctx == nullptr && (kv_k_label != "F16" || kv_v_label != "F16" || fa_label != "AUTO")) {
-        LOGI("Contexto com kv=%s/%s fa=%s falhou para este modelo; tentando fallback seguro (F16/F16/AUTO)...",
+    if (g_ctx == nullptr && (kv_k_label != "F16" || kv_v_label != "F16" || fa_label != "ENABLED")) {
+        LOGI("Contexto com kv=%s/%s fa=%s falhou para este modelo; tentando fallback seguro (F16/F16/ENABLED)...",
              kv_k_label.c_str(), kv_v_label.c_str(), fa_label.c_str());
         kv_k_label = "F16";
         kv_v_label = "F16";
-        fa_label = "AUTO";
+        fa_label = "ENABLED";
         configure_context_params(cparams, kv_k_label, kv_v_label, fa_label);
         g_ctx = llama_init_from_model(g_model, cparams);
     }
@@ -1107,6 +1285,10 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
     g_loaded_kv_type_k = kv_k_label;
     g_loaded_kv_type_v = kv_v_label;
     g_loaded_fa_mode = fa_label;
+    g_loaded_extra_bufts = active_extra_bufts;
+    g_loaded_mlock = use_mlock;
+    g_loaded_threads = resolved_threads;
+    g_loaded_affinity = pin_affinity;
     g_cached_tokens.clear();
 
 #ifdef NUCLEO_HAS_MTMD
@@ -1117,14 +1299,18 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
     }
 #endif
 
-    LOGI("Contexto criado em %lld ms (n_ctx=%d, kv_k=%s, kv_v=%s, fa=%s, threads_decode=%d, threads_prefill=%d, big_cores=%d, hw_cores=%u)",
+    LOGI("Contexto criado em %lld ms (n_ctx=%d, n_batch=%u, n_ubatch=%u, kv_k=%s, kv_v=%s, fa=%s, threads=%d/%d, affinity=%d[%d], big_cores=%d, hw_cores=%u)",
          static_cast<long long>(ctx_ms),
          effective_ctx,
+         cparams.n_batch,
+         cparams.n_ubatch,
          kv_k_label.c_str(),
          kv_v_label.c_str(),
          fa_label.c_str(),
          cparams.n_threads,
          cparams.n_threads_batch,
+         affinity_guard.is_active() ? 1 : 0,
+         affinity_guard.pinned_count(),
          detect_big_core_count(),
          std::thread::hardware_concurrency());
     return JNI_TRUE;
@@ -1203,6 +1389,10 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
         LOGE("Callback nulo em nativeGenerateStream");
         return -2;
     }
+
+    const int32_t active_threads = resolve_thread_count();
+    const bool pin_affinity = get_env_bool("NUCLEO_AFFINITY", true);
+    BigCoreAffinityGuard affinity_guard(pin_affinity, active_threads);
 
     jclass cb_cls = env->GetObjectClass(callback);
     jmethodID on_token_method = env->GetMethodID(cb_cls, "onTokenBytes", "([B)V");
@@ -1322,8 +1512,10 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
 #ifdef NUCLEO_HAS_LLAMA_COMMON
     if (use_jinja) {
         try {
-            auto tmpls = common_chat_templates_init(g_model, "");
-            if (tmpls) {
+            if (!g_cached_chat_templates) {
+                g_cached_chat_templates = common_chat_templates_init(g_model, "");
+            }
+            if (g_cached_chat_templates) {
                 common_chat_templates_inputs inputs;
                 inputs.add_generation_prompt = true;
                 inputs.use_jinja = true;
@@ -1347,7 +1539,7 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
                         inputs.chat_template_kwargs["reasoning_effort"] = "\"" + mode_lower + "\"";
                     }
                 }
-                const auto chat_params = common_chat_templates_apply(tmpls.get(), inputs);
+                const auto chat_params = common_chat_templates_apply(g_cached_chat_templates.get(), inputs);
                 std::string rendered_jinja = extract_chat_prompt_str(chat_params.prompt);
                 if (!rendered_jinja.empty()) {
                     prompt_text = std::move(rendered_jinja);
@@ -1612,9 +1804,9 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
              tokens_to_eval,
              n_ctx);
 
-        // Prefill em chunks adaptativos (32 ou 64 tokens para prompts longos) mantendo progresso e cancelamento responsivos
+        // Prefill em blocos de 128-256 tokens para aproveitar n_ubatch=512 sem perder progresso/cancelamento
         const auto prefill_t0 = std::chrono::steady_clock::now();
-        const int32_t chunk_size = (tokens_to_eval > 512) ? 64 : 32;
+        const int32_t chunk_size = (tokens_to_eval >= 512) ? 256 : 128;
         int32_t prefill_processed = 0;
         if (tokens_to_eval > 0) {
             emit_prefill_progress(env, callback, on_prefill_method, 0, tokens_to_eval);
@@ -1633,7 +1825,9 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
             const auto chunk_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - chunk_t0
             ).count();
-            LOGI("Prefill chunk off=%d cnt=%d %lld ms", offset, count, static_cast<long long>(chunk_ms));
+            if (chunk_ms > 500) {
+                LOGI("Prefill chunk off=%d cnt=%d %lld ms", offset, count, static_cast<long long>(chunk_ms));
+            }
             if (decode_rc != 0) {
                 LOGE("Erro em llama_decode durante prefill (rc=%d, offset=%d, count=%d)", decode_rc, offset, count);
                 llama_memory_clear(mem, true);
@@ -1658,28 +1852,47 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
              static_cast<long long>(prefill_ms), tokens_to_eval, n_prompt_tokens, prefill_tps);
     }
 
-    auto sparams = llama_sampler_chain_default_params();
-    llama_sampler * smpl = llama_sampler_chain_init(sparams);
+    double prefill_tps_measured = 0.0;
     const int32_t n_vocab = llama_vocab_n_tokens(vocab);
-    llama_sampler_chain_add(
-        smpl,
-        invoke_penalties_sampler(
-            llama_sampler_init_penalties,
-            n_vocab,
-            64,
-            repeat_penalty,
-            0.0f,
-            0.0f
-        )
-    );
-    if (temperature <= 0.01f) {
-        llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
+    const int32_t clamped_top_k = std::max(1, static_cast<int32_t>(top_k));
+    const float clamped_top_p = std::clamp(top_p, 0.05f, 1.0f);
+    if (g_cached_sampler != nullptr &&
+        g_sampler_n_vocab == n_vocab &&
+        g_sampler_temp == temperature &&
+        g_sampler_top_p == clamped_top_p &&
+        g_sampler_top_k == clamped_top_k &&
+        g_sampler_repeat_penalty == repeat_penalty) {
+        llama_sampler_reset(g_cached_sampler);
     } else {
-        llama_sampler_chain_add(smpl, llama_sampler_init_top_k(std::max(1, static_cast<int>(top_k))));
-        llama_sampler_chain_add(smpl, llama_sampler_init_top_p(std::clamp(top_p, 0.05f, 1.0f), 1));
-        llama_sampler_chain_add(smpl, llama_sampler_init_temp(temperature));
-        llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+        free_cached_sampler_locked();
+        auto sparams = llama_sampler_chain_default_params();
+        g_cached_sampler = llama_sampler_chain_init(sparams);
+        llama_sampler_chain_add(
+            g_cached_sampler,
+            invoke_penalties_sampler(
+                llama_sampler_init_penalties,
+                n_vocab,
+                64,
+                repeat_penalty,
+                0.0f,
+                0.0f
+            )
+        );
+        if (temperature <= 0.01f) {
+            llama_sampler_chain_add(g_cached_sampler, llama_sampler_init_greedy());
+        } else {
+            llama_sampler_chain_add(g_cached_sampler, llama_sampler_init_top_k(clamped_top_k));
+            llama_sampler_chain_add(g_cached_sampler, llama_sampler_init_top_p(clamped_top_p, 1));
+            llama_sampler_chain_add(g_cached_sampler, llama_sampler_init_temp(temperature));
+            llama_sampler_chain_add(g_cached_sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+        }
+        g_sampler_n_vocab = n_vocab;
+        g_sampler_temp = temperature;
+        g_sampler_top_p = clamped_top_p;
+        g_sampler_top_k = clamped_top_k;
+        g_sampler_repeat_penalty = repeat_penalty;
     }
+    llama_sampler * smpl = g_cached_sampler;
 
     const int32_t available_gen = std::max(32, n_ctx - n_prompt_tokens - 4);
     const int32_t requested_gen = std::max<int32_t>(32, max_tokens);
@@ -1694,7 +1907,9 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
     bool saw_open_think = prompt_opens_think;
     bool saw_close_think = false;
     std::string tag_scan_tail;
+    tag_scan_tail.reserve(128);
     std::string pending_utf8;
+    pending_utf8.reserve(256);
     std::vector<char> piece_buf(256);
     const auto gen_t0 = std::chrono::steady_clock::now();
 
@@ -1718,7 +1933,7 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
 
         if (prompt_opens_think && !emitted_think_header) {
             emitted_think_header = true;
-            if (emit_bytes_to_callback(env, callback, on_token_method, "<think>\n")) {
+            if (emit_bytes_span_to_callback(env, callback, on_token_method, "<think>\n", 8)) {
                 ++emitted_callbacks;
             }
         }
@@ -1774,7 +1989,7 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
             pending_utf8.append(piece_buf.data(), static_cast<size_t>(n_piece));
             const size_t valid_len = valid_utf8_prefix_len(pending_utf8);
             if (valid_len > 0) {
-                if (!emit_bytes_to_callback(env, callback, on_token_method, pending_utf8.substr(0, valid_len))) {
+                if (!emit_bytes_span_to_callback(env, callback, on_token_method, pending_utf8.data(), valid_len)) {
                     break;
                 }
                 ++emitted_callbacks;
@@ -1798,7 +2013,7 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
     }
 
     if (!pending_utf8.empty()) {
-        if (emit_bytes_to_callback(env, callback, on_token_method, pending_utf8)) {
+        if (emit_bytes_span_to_callback(env, callback, on_token_method, pending_utf8.data(), pending_utf8.size())) {
             ++emitted_callbacks;
         }
     }
@@ -1809,10 +2024,20 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
     const double decode_tps = (gen_ms > 0)
         ? (static_cast<double>(generated_count) * 1000.0 / static_cast<double>(gen_ms))
         : 0.0;
-    LOGI("Geração finalizada: tokens=%d, callbacks=%d, tempo=%lld ms (%.2f tok/s)",
-         generated_count, emitted_callbacks, static_cast<long long>(gen_ms), decode_tps);
+    LOGI("Geração finalizada: tokens=%d, callbacks=%d, tempo=%lld ms (tg=%.2f tok/s) | threads=%d affinity=%d n_ctx=%d kv=%s/%s fa=%s extra_bufts=%d",
+         generated_count,
+         emitted_callbacks,
+         static_cast<long long>(gen_ms),
+         decode_tps,
+         active_threads,
+         affinity_guard.is_active() ? 1 : 0,
+         n_ctx,
+         g_loaded_kv_type_k.c_str(),
+         g_loaded_kv_type_v.c_str(),
+         g_loaded_fa_mode.c_str(),
+         g_loaded_extra_bufts ? 1 : 0);
 
-    llama_sampler_free(smpl);
+    (void) prefill_tps_measured;
     return generated_count;
 }
 

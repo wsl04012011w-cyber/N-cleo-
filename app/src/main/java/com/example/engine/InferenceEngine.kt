@@ -34,9 +34,13 @@ enum class FlashAttentionMode(val id: String, val label: String) {
 data class EngineRuntimeConfig(
     val kvCacheTypeK: String = KvCacheType.F16.id,
     val kvCacheTypeV: String = KvCacheType.F16.id,
-    val flashAttentionMode: String = FlashAttentionMode.AUTO.id,
+    val flashAttentionMode: String = FlashAttentionMode.ENABLED.id,
     val useJinjaTemplate: Boolean = true,
-    val contextLength: Int = 8192
+    val contextLength: Int = 8192,
+    val threadCountOverride: Int = 0, // 0 = auto (núcleos grandes)
+    val pinBigCoresAffinity: Boolean = true,
+    val useExtraBufts: Boolean = true,
+    val useMlock: Boolean = false
 )
 
 enum class ContextAdaptationPhase {

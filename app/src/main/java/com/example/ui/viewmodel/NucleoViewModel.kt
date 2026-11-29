@@ -730,21 +730,33 @@ class NucleoViewModel(
         kvCacheTypeV: String,
         flashAttentionMode: String,
         useJinjaTemplate: Boolean,
-        contextLength: Int
+        contextLength: Int,
+        threadCountOverride: Int = preferences.value.threadCountOverride,
+        pinBigCoresAffinity: Boolean = preferences.value.pinBigCoresAffinity,
+        useExtraBufts: Boolean = preferences.value.useExtraBufts,
+        useMlock: Boolean = preferences.value.useMlock
     ) {
         val prev = preferences.value
         val engineEdited = prev.kvCacheTypeK != kvCacheTypeK ||
             prev.kvCacheTypeV != kvCacheTypeV ||
             prev.flashAttentionMode != flashAttentionMode ||
             prev.useJinjaTemplate != useJinjaTemplate ||
-            prev.contextLength != contextLength
+            prev.contextLength != contextLength ||
+            prev.threadCountOverride != threadCountOverride ||
+            prev.pinBigCoresAffinity != pinBigCoresAffinity ||
+            prev.useExtraBufts != useExtraBufts ||
+            prev.useMlock != useMlock
         viewModelScope.launch {
             repository.setEngineRuntimeSettings(
                 kvCacheTypeK = kvCacheTypeK,
                 kvCacheTypeV = kvCacheTypeV,
                 flashAttentionMode = flashAttentionMode,
                 useJinjaTemplate = useJinjaTemplate,
-                contextLength = contextLength
+                contextLength = contextLength,
+                threadCountOverride = threadCountOverride,
+                pinBigCoresAffinity = pinBigCoresAffinity,
+                useExtraBufts = useExtraBufts,
+                useMlock = useMlock
             )
             if (engineEdited && repository.hasLoadedModel()) {
                 _pendingEngineReload.value = true

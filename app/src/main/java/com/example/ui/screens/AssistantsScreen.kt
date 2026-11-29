@@ -30,12 +30,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
-import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -69,6 +66,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ui.components.NucleoIcons
 import com.example.data.local.AssistantPresetEntity
 import com.example.ui.navigation.AssistantStyleRegistry
 import com.example.ui.viewmodel.AssistantFilter
@@ -351,7 +349,7 @@ private fun AtomicAssistantCard(
                     modifier = Modifier.minimumInteractiveComponentSize()
                 ) {
                     Icon(
-                        imageVector = if (assistant.isFavorite) Icons.Filled.Star else Icons.Outlined.StarBorder,
+                        imageVector = if (assistant.isFavorite) Icons.Filled.Star else NucleoIcons.StarBorder,
                         contentDescription = "Favoritar assistente",
                         tint = if (assistant.isFavorite) MaterialTheme.colorScheme.onSurface
                         else MaterialTheme.colorScheme.onSurfaceVariant
@@ -399,7 +397,7 @@ private fun AtomicAssistantCard(
                         modifier = Modifier.minimumInteractiveComponentSize()
                     ) {
                         Icon(
-                            imageVector = Icons.Filled.ContentCopy,
+                            imageVector = NucleoIcons.ContentCopy,
                             contentDescription = "Duplicar assistente",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -410,7 +408,7 @@ private fun AtomicAssistantCard(
                             modifier = Modifier.minimumInteractiveComponentSize()
                         ) {
                             Icon(
-                                imageVector = Icons.Filled.DeleteOutline,
+                                imageVector = NucleoIcons.DeleteOutline,
                                 contentDescription = "Excluir assistente",
                                 tint = MaterialTheme.colorScheme.error
                             )

@@ -14,6 +14,7 @@ android {
 
   val enableLlamaCpp = providers.gradleProperty("enableLlamaCpp").orNull?.toBoolean() == true
   val enableVulkan = providers.gradleProperty("enableVulkan").orNull?.toBoolean() == true
+  val enableMtmd = providers.gradleProperty("enableMtmd").orNull?.toBoolean() ?: true
   val llamaCppDirPath = providers.gradleProperty("llamaCppDir").orNull
     ?: "${rootDir}/third_party/llama.cpp"
   val hasLlamaCppSources = file("${llamaCppDirPath}/CMakeLists.txt").exists()
@@ -28,19 +29,25 @@ android {
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     buildConfigField("boolean", "LLAMA_CPP_ENABLED", (enableLlamaCpp && hasLlamaCppSources).toString())
 
+    ndk {
+      abiFilters += listOf("arm64-v8a")
+    }
+    androidResources {
+      localeFilters += listOf("pt", "en")
+    }
+
     if (enableLlamaCpp && hasLlamaCppSources) {
-      ndk {
-        abiFilters += listOf("arm64-v8a")
-      }
       externalNativeBuild {
         cmake {
           arguments += listOf(
-            "-DANDROID_STL=c++_shared",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DANDROID_STL=c++_static",
             "-DANDROID_PLATFORM=android-28",
             "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
             "-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16",
             "-DLLAMA_CPP_DIR=$llamaCppDirPath",
-            "-DNUCLEO_ENABLE_VULKAN=${if (enableVulkan) "ON" else "OFF"}"
+            "-DNUCLEO_ENABLE_VULKAN=${if (enableVulkan) "ON" else "OFF"}",
+            "-DNUCLEO_ENABLE_MTMD=${if (enableMtmd) "ON" else "OFF"}"
           )
         }
       }
@@ -78,7 +85,8 @@ android {
   buildTypes {
     release {
       isCrunchPngs = false
-      isMinifyEnabled = false
+      isMinifyEnabled = true
+      isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
@@ -100,7 +108,7 @@ android {
   }
   packaging {
     jniLibs {
-      useLegacyPackaging = false
+      useLegacyPackaging = true
     }
   }
   testOptions { unitTests { isIncludeAndroidResources = true } }
@@ -132,7 +140,7 @@ dependencies {
   // implementation(libs.androidx.camera.lifecycle)
   // implementation(libs.androidx.camera.view)
   implementation(libs.androidx.compose.material.icons.core)
-  implementation(libs.androidx.compose.material.icons.extended)
+  // implementation(libs.androidx.compose.material.icons.extended)
   implementation(libs.androidx.compose.material3)
   implementation(libs.androidx.compose.ui)
   implementation(libs.androidx.compose.ui.graphics)

@@ -17,6 +17,11 @@ on:
         required: false
         default: false
         type: boolean
+      enable_mtmd:
+        description: "Compilar projetor multimodal mtmd (visão)"
+        required: false
+        default: true
+        type: boolean
       build_variant:
         description: "Variante do APK (debug ou release)"
         required: false
@@ -113,6 +118,7 @@ jobs:
         run: |
           VARIANT="${{ inputs.build_variant || 'release' }}"
           VULKAN_FLAG="${{ inputs.enable_vulkan || false }}"
+          MTMD_FLAG="${{ inputs.enable_mtmd != false }}"
 
           if [ "$VARIANT" = "release" ]; then
             if [ -n "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" ]; then
@@ -136,20 +142,25 @@ jobs:
           gradle "$GRADLE_TASK" \
             -PenableLlamaCpp=true \
             -PenableVulkan="$VULKAN_FLAG" \
+            -PenableMtmd="$MTMD_FLAG" \
             -PllamaCppDir="$GITHUB_WORKSPACE/third_party/llama.cpp" \
             --no-daemon --stacktrace
 
       - name: Verify native library inside APK
         run: |
           echo "=== CMakeCache (CMAKE_BUILD_TYPE / flags / ggml-cpu) ==="
-          find app/.cxx -name "CMakeCache.txt" -exec grep -E "CMAKE_BUILD_TYPE:|CMAKE_C_FLAGS(_DEBUG|_RELEASE)?:|CMAKE_CXX_FLAGS(_DEBUG|_RELEASE)?:|GGML_CPU_ARM_ARCH:|GGML_CPU_KLEIDIAI:" {} + || true
+          find app/.cxx -name "CMakeCache.txt" -exec grep -E "CMAKE_BUILD_TYPE:|CMAKE_C_FLAGS(_DEBUG|_RELEASE)?:|CMAKE_CXX_FLAGS(_DEBUG|_RELEASE)?:|GGML_CPU_ARM_ARCH:|GGML_CPU_KLEIDIAI:|NUCLEO_ENABLE_MTMD:" {} + || true
           echo "=== Flags de compilação do ggml-cpu (build.ninja) ==="
           find app/.cxx -name "build.ninja" -exec grep -A 4 "ggml-cpu" {} + | head -n 45 || true
+          echo "=== Tamanho .so antes e depois do strip ==="
+          find app/build/intermediates -name "*.so" -exec ls -lh {} + || true
 
           APK_PATH=$(find app/build/outputs/apk -name "*.apk" | head -n 1)
           echo "APK gerado: $APK_PATH"
           ls -lh "$APK_PATH"
-          unzip -l "$APK_PATH" | grep -E "libnucleo_llama\.so|libc\+\+_shared\.so"
+          unzip -lv "$APK_PATH" | grep -E "libnucleo_llama\.so|libc\+\+_shared\.so" || true
+          echo "=== Top 15 maiores entradas do APK ==="
+          unzip -lv "$APK_PATH" | sort -k1 -rn | head -n 15
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4

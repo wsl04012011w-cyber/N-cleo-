@@ -14,6 +14,7 @@ if(NOT EXISTS "${LLAMA_CPP_DIR}/CMakeLists.txt")
 endif()
 
 option(NUCLEO_ENABLE_VULKAN "Habilitar backend Vulkan no ggml/llama.cpp" OFF)
+option(NUCLEO_ENABLE_MTMD "Compilar suporte multimodal (libmtmd) para imagens" ON)
 
 # ==============================================================================
 # Configurações e otimizações recomendadas pelo llama.cpp para Android (arm64)
@@ -40,12 +41,23 @@ else()
     set(GGML_CPU_KLEIDIAI OFF CACHE BOOL "" FORCE)
 endif()
 
-# 4. Habilita 'common' (para parser Jinja/minja em chat.h) e desativa desktop/servidor/testes
+# 4. Habilita 'common' (para parser Jinja/minja em chat.h) e desativa backends/binários não usados
 set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
+set(GGML_OPENCL OFF CACHE BOOL "" FORCE)
+set(GGML_HEXAGON OFF CACHE BOOL "" FORCE)
+set(GGML_CUDA OFF CACHE BOOL "" FORCE)
+set(GGML_BLAS OFF CACHE BOOL "" FORCE)
+set(GGML_RPC OFF CACHE BOOL "" FORCE)
+set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
+set(GGML_CPU_ALL_VARIANTS OFF CACHE BOOL "" FORCE)
 set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
 set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_COMMON ON CACHE BOOL "" FORCE)
-set(LLAMA_BUILD_MTMD ON CACHE BOOL "" FORCE)
+if(NUCLEO_ENABLE_MTMD)
+    set(LLAMA_BUILD_MTMD ON CACHE BOOL "" FORCE)
+else()
+    set(LLAMA_BUILD_MTMD OFF CACHE BOOL "" FORCE)
+endif()
 set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
@@ -68,7 +80,7 @@ elseif(TARGET llama-common)
 endif()
 
 set(NUCLEO_MTMD_TARGET "")
-if(TARGET mtmd AND EXISTS "${LLAMA_CPP_DIR}/tools/mtmd/mtmd.h")
+if(NUCLEO_ENABLE_MTMD AND TARGET mtmd AND EXISTS "${LLAMA_CPP_DIR}/tools/mtmd/mtmd.h")
     set(NUCLEO_MTMD_TARGET mtmd)
 endif()
 
@@ -105,9 +117,10 @@ target_compile_options(nucleo_llama PRIVATE
     -fdata-sections
 )
 
-# Alinhamento ELF de 16 KB obrigatório para Android 15+ (NDK r28+)
+# Alinhamento ELF de 16 KB obrigatório para Android 15+ (NDK r28+) + gc-sections + sem build-id
 target_link_options(nucleo_llama PRIVATE
     -Wl,--gc-sections
+    -Wl,--build-id=none
     -Wl,-z,max-page-size=16384
 )
 

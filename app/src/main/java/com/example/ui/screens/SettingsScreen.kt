@@ -1,6 +1,8 @@
 package com.example.ui.screens
 
 import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -24,11 +26,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.DeleteSweep
-import androidx.compose.material.icons.filled.Memory
-import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -53,6 +51,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ui.components.NucleoIcons
 import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.viewmodel.NucleoViewModel
@@ -127,21 +126,21 @@ fun SettingsScreen(
                 ) {
                     Column {
                         SettingsLinkRow(
-                            icon = Icons.Filled.Tune,
+                            icon = NucleoIcons.Tune,
                             title = "Ajustes de inferência",
                             subtitle = "Temperatura, contexto até 128K, KV cache e prompt",
                             onClick = onOpenInferenceSettings
                         )
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         SettingsLinkRow(
-                            icon = Icons.Filled.Psychology,
+                            icon = NucleoIcons.Psychology,
                             title = "Assistentes & Prompts",
                             subtitle = "${assistants.size} assistentes salvos localmente",
                             onClick = onOpenAssistants
                         )
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         SettingsLinkRow(
-                            icon = Icons.Filled.Memory,
+                            icon = NucleoIcons.Memory,
                             title = "Modelos & Engine",
                             subtitle = "Catálogo de slots GGUF e modo estrutural",
                             onClick = onOpenModels
@@ -244,12 +243,67 @@ fun SettingsScreen(
                                 .testTag("clear_all_history_button")
                         ) {
                             Icon(
-                                imageVector = Icons.Filled.DeleteSweep,
+                                imageVector = NucleoIcons.DeleteSweep,
                                 contentDescription = null,
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("Apagar histórico local")
+                        }
+                    }
+                }
+
+                // Battery Optimization Card (manual system screen only)
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Text(
+                            text = "Desempenho e bateria",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Permite reduzir throttling e evitar pausas em gerações longas ao definir o uso de bateria como Sem restrições.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        OutlinedButton(
+                            onClick = {
+                                val opened = runCatching {
+                                    context.startActivity(
+                                        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                                    )
+                                }.isSuccess
+                                if (!opened) {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(
+                                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                                Uri.fromParts("package", context.packageName, null)
+                                            )
+                                        )
+                                    }
+                                }
+                            },
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("battery_optimization_button")
+                        ) {
+                            Icon(
+                                imageVector = NucleoIcons.Bolt,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Ignorar otimização de bateria")
                         }
                     }
                 }

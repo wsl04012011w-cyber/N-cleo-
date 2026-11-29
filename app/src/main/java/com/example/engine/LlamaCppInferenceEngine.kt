@@ -9,6 +9,8 @@ import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
+import android.system.Os
 import com.example.data.local.MessageEntity
 import com.example.data.local.MessageRole
 import com.example.data.local.ModelSlotEntity
@@ -32,6 +34,7 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -187,7 +190,19 @@ class LlamaCppInferenceEngine(
     private var lastLoadedKvV: String = KvCacheType.F16.id
 
     @Volatile
-    private var lastLoadedFaMode: String = FlashAttentionMode.AUTO.id
+    private var lastLoadedFaMode: String = FlashAttentionMode.ENABLED.id
+
+    @Volatile
+    private var lastLoadedThreads: Int = 0
+
+    @Volatile
+    private var lastLoadedAffinity: Boolean = true
+
+    @Volatile
+    private var lastLoadedExtraBufts: Boolean = true
+
+    @Volatile
+    private var lastLoadedMlock: Boolean = false
 
     private val _status = MutableStateFlow(EngineState.READY)
     override val status: StateFlow<EngineState> = _status.asStateFlow()
@@ -263,6 +278,10 @@ class LlamaCppInferenceEngine(
             lastLoadedKvK == runtimeConfig.kvCacheTypeK &&
             lastLoadedKvV == runtimeConfig.kvCacheTypeV &&
             lastLoadedFaMode == runtimeConfig.flashAttentionMode &&
+            lastLoadedThreads == runtimeConfig.threadCountOverride &&
+            lastLoadedAffinity == runtimeConfig.pinBigCoresAffinity &&
+            lastLoadedExtraBufts == runtimeConfig.useExtraBufts &&
+            lastLoadedMlock == runtimeConfig.useMlock &&
             _status.value == EngineState.READY
         ) {
             NucleoLogger.i(
@@ -289,6 +308,7 @@ class LlamaCppInferenceEngine(
                         }
                     }
                     try {
+                        applyRuntimeEnvironment(runtimeConfig)
                         val loaded = LlamaCppNativeBridge.nativeLoadModel(
                             modelPath = modelFile.absolutePath,
                             mmprojPath = mmprojPath,
@@ -308,6 +328,10 @@ class LlamaCppInferenceEngine(
                             lastLoadedKvK = runtimeConfig.kvCacheTypeK
                             lastLoadedKvV = runtimeConfig.kvCacheTypeV
                             lastLoadedFaMode = runtimeConfig.flashAttentionMode
+                            lastLoadedThreads = runtimeConfig.threadCountOverride
+                            lastLoadedAffinity = runtimeConfig.pinBigCoresAffinity
+                            lastLoadedExtraBufts = runtimeConfig.useExtraBufts
+                            lastLoadedMlock = runtimeConfig.useMlock
                             refreshCapabilitiesFromNative()
                             if (_status.value == EngineState.INITIALIZING) {
                                 _status.value = EngineState.READY
@@ -354,8 +378,39 @@ class LlamaCppInferenceEngine(
         lastLoadedCtx = 0
         lastLoadedKvK = KvCacheType.F16.id
         lastLoadedKvV = KvCacheType.F16.id
-        lastLoadedFaMode = FlashAttentionMode.AUTO.id
+        lastLoadedFaMode = FlashAttentionMode.ENABLED.id
+        lastLoadedThreads = 0
+        lastLoadedAffinity = true
+        lastLoadedExtraBufts = true
+        lastLoadedMlock = false
         clearThinkingCapability()
+    }
+
+    private fun applyRuntimeEnvironment(config: EngineRuntimeConfig) {
+        runCatching {
+            Os.setenv("NUCLEO_THREADS", config.threadCountOverride.coerceIn(0, 16).toString(), true)
+            Os.setenv("NUCLEO_AFFINITY", if (config.pinBigCoresAffinity) "1" else "0", true)
+            Os.setenv("NUCLEO_EXTRA_BUFTS", if (config.useExtraBufts) "1" else "0", true)
+            Os.setenv("NUCLEO_USE_MLOCK", if (config.useMlock) "1" else "0", true)
+        }.onFailure { err ->
+            NucleoLogger.w("Inference", "Falha ao configurar variáveis nativas: ${err.message}")
+        }
+    }
+
+    private fun readThermalStatusLabel(): String {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return "N/A"
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return "N/A"
+        val status = runCatching { pm.currentThermalStatus }.getOrDefault(-1)
+        return when (status) {
+            PowerManager.THERMAL_STATUS_NONE -> "NONE(0)"
+            PowerManager.THERMAL_STATUS_LIGHT -> "LIGHT(1)"
+            PowerManager.THERMAL_STATUS_MODERATE -> "MODERATE(2)"
+            PowerManager.THERMAL_STATUS_SEVERE -> "SEVERE(3)"
+            PowerManager.THERMAL_STATUS_CRITICAL -> "CRITICAL(4)"
+            PowerManager.THERMAL_STATUS_EMERGENCY -> "EMERGENCY(5)"
+            PowerManager.THERMAL_STATUS_SHUTDOWN -> "SHUTDOWN(6)"
+            else -> "UNKNOWN($status)"
+        }
     }
 
     private fun queryRamCeiling(modelFile: File, runtimeConfig: EngineRuntimeConfig): Int {
@@ -428,6 +483,12 @@ class LlamaCppInferenceEngine(
             val startedAt = System.currentTimeMillis()
             var tokenCount = 0
             var emittedChars = 0
+            val thermalStart = readThermalStatusLabel()
+            NucleoLogger.i(
+                "Telemetry",
+                "Térmica início: $thermalStart (modelo=${request.modelSlot.displayName}, quant=${request.modelSlot.quantizationLabel})"
+            )
+            GenerationForegroundService.start(context, request.modelSlot.displayName)
 
             try {
                 val loadedAttachments = loadAttachmentsContent(request.attachments)
@@ -483,16 +544,21 @@ class LlamaCppInferenceEngine(
                         lastLoadedCtx == initialCtx &&
                         lastLoadedKvK == rc.kvCacheTypeK &&
                         lastLoadedKvV == rc.kvCacheTypeV &&
-                        lastLoadedFaMode == rc.flashAttentionMode
+                        lastLoadedFaMode == rc.flashAttentionMode &&
+                        lastLoadedThreads == rc.threadCountOverride &&
+                        lastLoadedAffinity == rc.pinBigCoresAffinity &&
+                        lastLoadedExtraBufts == rc.useExtraBufts &&
+                        lastLoadedMlock == rc.useMlock
                     )
                 if (!alreadyLoaded) {
                     _status.value = EngineState.INITIALIZING
                     NucleoLogger.i(
                         "Inference",
-                        "Carregando/ajustando contexto nativo (ctx=$initialCtx, kv=${rc.kvCacheTypeK}/${rc.kvCacheTypeV}, fa=${rc.flashAttentionMode}, mmproj=${mmprojPath.isNotBlank()})..."
+                        "Carregando/ajustando contexto nativo (ctx=$initialCtx, kv=${rc.kvCacheTypeK}/${rc.kvCacheTypeV}, fa=${rc.flashAttentionMode}, extra_bufts=${rc.useExtraBufts}, mlock=${rc.useMlock}, threads=${rc.threadCountOverride}, mmproj=${mmprojPath.isNotBlank()})..."
                     )
                 }
 
+                applyRuntimeEnvironment(rc)
                 val loaded = LlamaCppNativeBridge.nativeLoadModel(
                     modelPath = modelFile.absolutePath,
                     mmprojPath = mmprojPath,
@@ -529,6 +595,10 @@ class LlamaCppInferenceEngine(
                 lastLoadedKvK = rc.kvCacheTypeK
                 lastLoadedKvV = rc.kvCacheTypeV
                 lastLoadedFaMode = rc.flashAttentionMode
+                lastLoadedThreads = rc.threadCountOverride
+                lastLoadedAffinity = rc.pinBigCoresAffinity
+                lastLoadedExtraBufts = rc.useExtraBufts
+                lastLoadedMlock = rc.useMlock
                 refreshCapabilitiesFromNative()
 
                 if (decodedImages.isNotEmpty() && !_visionReady.value) {
@@ -577,6 +647,7 @@ class LlamaCppInferenceEngine(
                             "Inference",
                             "Contexto atingido ($totalDirectChars chars > $singlePassCharBudget); adaptando n_ctx $actualCtx -> $targetAdaptedCtx (teto RAM=$ramCeilingCtx)"
                         )
+                        applyRuntimeEnvironment(rc)
                         val reconfigured = LlamaCppNativeBridge.nativeLoadModel(
                             modelPath = modelFile.absolutePath,
                             mmprojPath = mmprojPath,
@@ -732,6 +803,9 @@ class LlamaCppInferenceEngine(
                 val watchdogTriggered = AtomicBoolean(false)
                 val lastActivityAt = AtomicLong(System.currentTimeMillis())
                 var generationStartMs = 0L
+                var prefillStartMs = 0L
+                var prefillLastTokens = 0
+                var prefillTotalTokensMax = 0
 
                 val watchdogJob = launchWatchdog(
                     firstTokenReceived = firstTokenReceived,
@@ -742,13 +816,23 @@ class LlamaCppInferenceEngine(
 
                 val callback = object : LlamaCppNativeBridge.TokenCallback {
                     override fun onPrefillProgress(processedTokens: Int, totalTokens: Int) {
-                        lastActivityAt.set(System.currentTimeMillis())
+                        val nowMs = System.currentTimeMillis()
+                        if (prefillStartMs == 0L) {
+                            prefillStartMs = nowMs
+                        }
+                        if (processedTokens > prefillLastTokens) {
+                            prefillLastTokens = processedTokens
+                        }
+                        if (totalTokens > prefillTotalTokensMax) {
+                            prefillTotalTokensMax = totalTokens
+                        }
+                        lastActivityAt.set(nowMs)
                         trySend(
                             GenerationChunk(
                                 deltaText = "",
                                 isFinished = false,
                                 tokensGenerated = 0,
-                                elapsedMs = System.currentTimeMillis() - startedAt,
+                                elapsedMs = nowMs - startedAt,
                                 isPrefill = true,
                                 prefillProcessedTokens = processedTokens,
                                 prefillTotalTokens = totalTokens,
@@ -820,6 +904,48 @@ class LlamaCppInferenceEngine(
                 } else {
                     (nowEnd - startedAt).coerceAtLeast(1L)
                 }
+                val thermalEnd = readThermalStatusLabel()
+                val prefillTokens = maxOf(prefillTotalTokensMax, prefillLastTokens)
+                val prefillMs = if (prefillStartMs > 0L && generationStartMs > prefillStartMs) {
+                    (generationStartMs - prefillStartMs).coerceAtLeast(1L)
+                } else {
+                    0L
+                }
+                val ppTokPerSec = if (prefillTokens > 0 && prefillMs > 0L) {
+                    (prefillTokens * 1000.0) / prefillMs
+                } else {
+                    0.0
+                }
+                val finalGenTokens = result.coerceAtLeast(tokenCount)
+                val tgTokPerSec = if (finalGenTokens > 0 && elapsed > 0L) {
+                    (finalGenTokens * 1000.0) / elapsed
+                } else {
+                    0.0
+                }
+                val threadLabel = if (rc.threadCountOverride > 0) "${rc.threadCountOverride}" else "auto"
+
+                NucleoLogger.i(
+                    "Telemetry",
+                    String.format(
+                        Locale.US,
+                        "Geração: model=%s quant=%s threads=%s affinity=%s ctx=%d kv=%s/%s fa=%s extra_bufts=%s pp=%dtok (%.2f t/s) tg=%dtok (%.2f t/s) thermal=%s->%s",
+                        request.modelSlot.displayName,
+                        request.modelSlot.quantizationLabel,
+                        threadLabel,
+                        rc.pinBigCoresAffinity,
+                        actualCtx,
+                        rc.kvCacheTypeK,
+                        rc.kvCacheTypeV,
+                        rc.flashAttentionMode,
+                        rc.useExtraBufts,
+                        prefillTokens,
+                        ppTokPerSec,
+                        finalGenTokens,
+                        tgTokPerSec,
+                        thermalStart,
+                        thermalEnd
+                    )
+                )
                 NucleoLogger.i(
                     "Inference",
                     "nativeGenerateStream retornou result=$result, callbacks=$tokenCount, chars=$emittedChars, decodeElapsed=${elapsed}ms, totalElapsed=${nowEnd - startedAt}ms, watchdog=${watchdogTriggered.get()}"
@@ -889,6 +1015,7 @@ class LlamaCppInferenceEngine(
                 )
                 finishedNormally = true
             } finally {
+                GenerationForegroundService.stop(context)
                 logPoller.cancel()
                 LlamaCppNativeBridge.drainLogsToLogger()
                 if (_status.value == EngineState.GENERATING || _status.value == EngineState.INITIALIZING) {

@@ -18,9 +18,13 @@ data class UserPreferences(
     val defaultMaxTokens: Int = 4096,
     val kvCacheTypeK: String = "F16",
     val kvCacheTypeV: String = "F16",
-    val flashAttentionMode: String = "AUTO",
+    val flashAttentionMode: String = "ENABLED",
     val useJinjaTemplate: Boolean = true,
-    val contextLength: Int = 8192
+    val contextLength: Int = 8192,
+    val threadCountOverride: Int = 0,
+    val pinBigCoresAffinity: Boolean = true,
+    val useExtraBufts: Boolean = true,
+    val useMlock: Boolean = false
 )
 
 class UserPreferencesDataStore(private val context: Context) {
@@ -34,6 +38,10 @@ class UserPreferencesDataStore(private val context: Context) {
         val FLASH_ATTENTION_MODE = stringPreferencesKey("flash_attention_mode")
         val USE_JINJA_TEMPLATE = booleanPreferencesKey("use_jinja_template")
         val CONTEXT_LENGTH = intPreferencesKey("context_length")
+        val THREAD_COUNT_OVERRIDE = intPreferencesKey("thread_count_override")
+        val PIN_BIG_CORES_AFFINITY = booleanPreferencesKey("pin_big_cores_affinity")
+        val USE_EXTRA_BUFTS = booleanPreferencesKey("use_extra_bufts")
+        val USE_MLOCK = booleanPreferencesKey("use_mlock")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.dataStore.data.map { prefs ->
@@ -45,9 +53,13 @@ class UserPreferencesDataStore(private val context: Context) {
             defaultMaxTokens = prefs[Keys.DEFAULT_MAX_TOKENS] ?: 4096,
             kvCacheTypeK = prefs[Keys.KV_CACHE_TYPE_K] ?: "F16",
             kvCacheTypeV = prefs[Keys.KV_CACHE_TYPE_V] ?: "F16",
-            flashAttentionMode = prefs[Keys.FLASH_ATTENTION_MODE] ?: "AUTO",
+            flashAttentionMode = prefs[Keys.FLASH_ATTENTION_MODE] ?: "ENABLED",
             useJinjaTemplate = prefs[Keys.USE_JINJA_TEMPLATE] ?: true,
-            contextLength = (prefs[Keys.CONTEXT_LENGTH] ?: 8192).coerceIn(4096, 131072)
+            contextLength = (prefs[Keys.CONTEXT_LENGTH] ?: 8192).coerceIn(4096, 131072),
+            threadCountOverride = (prefs[Keys.THREAD_COUNT_OVERRIDE] ?: 0).coerceIn(0, 16),
+            pinBigCoresAffinity = prefs[Keys.PIN_BIG_CORES_AFFINITY] ?: true,
+            useExtraBufts = prefs[Keys.USE_EXTRA_BUFTS] ?: true,
+            useMlock = prefs[Keys.USE_MLOCK] ?: false
         )
     }
 
@@ -68,7 +80,11 @@ class UserPreferencesDataStore(private val context: Context) {
         kvCacheTypeV: String,
         flashAttentionMode: String,
         useJinjaTemplate: Boolean,
-        contextLength: Int
+        contextLength: Int,
+        threadCountOverride: Int = 0,
+        pinBigCoresAffinity: Boolean = true,
+        useExtraBufts: Boolean = true,
+        useMlock: Boolean = false
     ) {
         context.dataStore.edit { prefs ->
             prefs[Keys.KV_CACHE_TYPE_K] = kvCacheTypeK
@@ -76,6 +92,10 @@ class UserPreferencesDataStore(private val context: Context) {
             prefs[Keys.FLASH_ATTENTION_MODE] = flashAttentionMode
             prefs[Keys.USE_JINJA_TEMPLATE] = useJinjaTemplate
             prefs[Keys.CONTEXT_LENGTH] = contextLength.coerceIn(4096, 131072)
+            prefs[Keys.THREAD_COUNT_OVERRIDE] = threadCountOverride.coerceIn(0, 16)
+            prefs[Keys.PIN_BIG_CORES_AFFINITY] = pinBigCoresAffinity
+            prefs[Keys.USE_EXTRA_BUFTS] = useExtraBufts
+            prefs[Keys.USE_MLOCK] = useMlock
         }
     }
 }

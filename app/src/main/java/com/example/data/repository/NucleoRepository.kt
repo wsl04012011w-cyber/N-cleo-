@@ -142,7 +142,11 @@ class NucleoRepository(
                 kvCacheTypeV = prefs.kvCacheTypeV,
                 flashAttentionMode = prefs.flashAttentionMode,
                 useJinjaTemplate = prefs.useJinjaTemplate,
-                contextLength = prefs.contextLength
+                contextLength = prefs.contextLength,
+                threadCountOverride = prefs.threadCountOverride,
+                pinBigCoresAffinity = prefs.pinBigCoresAffinity,
+                useExtraBufts = prefs.useExtraBufts,
+                useMlock = prefs.useMlock
             )
         )
     }
@@ -552,7 +556,11 @@ class NucleoRepository(
                 kvCacheTypeV = prefs.kvCacheTypeV,
                 flashAttentionMode = prefs.flashAttentionMode,
                 useJinjaTemplate = prefs.useJinjaTemplate,
-                contextLength = prefs.contextLength
+                contextLength = prefs.contextLength,
+                threadCountOverride = prefs.threadCountOverride,
+                pinBigCoresAffinity = prefs.pinBigCoresAffinity,
+                useExtraBufts = prefs.useExtraBufts,
+                useMlock = prefs.useMlock
             )
         )
         return inferenceEngine.generateStream(request)
@@ -571,13 +579,21 @@ class NucleoRepository(
         kvCacheTypeV: String,
         flashAttentionMode: String,
         useJinjaTemplate: Boolean,
-        contextLength: Int
+        contextLength: Int,
+        threadCountOverride: Int = 0,
+        pinBigCoresAffinity: Boolean = true,
+        useExtraBufts: Boolean = true,
+        useMlock: Boolean = false
     ) = preferencesDataStore.setEngineRuntimeSettings(
         kvCacheTypeK = kvCacheTypeK,
         kvCacheTypeV = kvCacheTypeV,
         flashAttentionMode = flashAttentionMode,
         useJinjaTemplate = useJinjaTemplate,
-        contextLength = contextLength
+        contextLength = contextLength,
+        threadCountOverride = threadCountOverride,
+        pinBigCoresAffinity = pinBigCoresAffinity,
+        useExtraBufts = useExtraBufts,
+        useMlock = useMlock
     )
 
     private fun estimateTokens(text: String): Int =
