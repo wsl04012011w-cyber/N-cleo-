@@ -52,6 +52,14 @@ data class DraftNewChatConfig(
     val parameters: GenerationParameters = GenerationParameters()
 )
 
+data class StreamingAssistantMessage(
+    val conversationId: String,
+    val messageId: String,
+    val content: String,
+    val tokensGenerated: Int,
+    val elapsedMs: Long
+)
+
 class NucleoViewModel(
     private val repository: NucleoRepository
 ) : ViewModel() {
@@ -97,8 +105,11 @@ class NucleoViewModel(
     val downloadStates: StateFlow<Map<String, ModelDownloadState>> = repository.downloadStates
     val mmprojDownloadStates: StateFlow<Map<String, ModelDownloadState>> = repository.mmprojDownloadStates
 
-    private val _selectedThinkingMode = MutableStateFlow("off")
+    private val _selectedThinkingMode = MutableStateFlow("auto")
     val selectedThinkingMode: StateFlow<String> = _selectedThinkingMode.asStateFlow()
+
+    private val _streamingAssistantMessage = MutableStateFlow<StreamingAssistantMessage?>(null)
+    val streamingAssistantMessage: StateFlow<StreamingAssistantMessage?> = _streamingAssistantMessage.asStateFlow()
 
     private val _promptProgress = MutableStateFlow<PromptProcessingProgress?>(null)
     val promptProgress: StateFlow<PromptProcessingProgress?> = _promptProgress.asStateFlow()
@@ -193,8 +204,11 @@ class NucleoViewModel(
         viewModelScope.launch {
             thinkingCapability.collect { cap ->
                 if (!cap.isSupported) {
-                    _selectedThinkingMode.value = "off"
-                } else if (_selectedThinkingMode.value !in cap.supportedModes) {
+                    _selectedThinkingMode.value = "auto"
+                } else if (
+                    _selectedThinkingMode.value == "auto" ||
+                    _selectedThinkingMode.value !in cap.supportedModes
+                ) {
                     _selectedThinkingMode.value = cap.defaultMode
                 }
             }
@@ -441,6 +455,13 @@ class NucleoViewModel(
                     modelLabel = modelSlot.displayName
                 )
                 assistantMessageId = pending.id
+                _streamingAssistantMessage.value = StreamingAssistantMessage(
+                    conversationId = conversation.id,
+                    messageId = pending.id,
+                    content = "",
+                    tokensGenerated = 0,
+                    elapsedMs = 0L
+                )
 
                 val cap = thinkingCapability.value
                 val effectiveThinkingMode = if (cap.isSupported && _selectedThinkingMode.value in cap.supportedModes) {
@@ -448,12 +469,12 @@ class NucleoViewModel(
                 } else if (cap.isSupported) {
                     cap.defaultMode
                 } else {
-                    "off"
+                    "auto"
                 }
 
-                var lastDbFlushMs = 0L
-                var lastFlushedLen = 0
-                var lastFlushedTokens = 0
+                // Atualiza o estado em memória a 10 fps; persiste no Room uma vez por segundo.
+                var lastUiFlushMs = 0L
+                var lastDbFlushMs = System.currentTimeMillis()
                 repository.streamInference(
                     conversation = conversation,
                     userPrompt = effectivePrompt,
@@ -487,14 +508,23 @@ class NucleoViewModel(
                     lastElapsed = chunk.elapsedMs
 
                     val now = System.currentTimeMillis()
-                    val shouldFlush = chunk.isFinished ||
-                        (lastFlushedLen == 0 && accumulated.isNotEmpty()) ||
-                        (now - lastDbFlushMs >= 90L && (accumulated.length != lastFlushedLen || lastTokens != lastFlushedTokens))
+                    val shouldUpdateUi = chunk.isFinished ||
+                        (accumulated.isNotEmpty() && now - lastUiFlushMs >= 100L)
+                    if (shouldUpdateUi) {
+                        lastUiFlushMs = now
+                        _streamingAssistantMessage.value = StreamingAssistantMessage(
+                            conversationId = conversation.id,
+                            messageId = pending.id,
+                            content = accumulated.toString(),
+                            tokensGenerated = lastTokens,
+                            elapsedMs = lastElapsed
+                        )
+                    }
 
-                    if (shouldFlush) {
+                    val shouldPersist = chunk.isFinished ||
+                        (accumulated.isNotEmpty() && now - lastDbFlushMs >= 1_000L)
+                    if (shouldPersist && accumulated.isNotEmpty()) {
                         lastDbFlushMs = now
-                        lastFlushedLen = accumulated.length
-                        lastFlushedTokens = lastTokens
                         repository.updateStreamingAssistantMessage(
                             messageId = pending.id,
                             content = accumulated.toString(),
@@ -527,12 +557,24 @@ class NucleoViewModel(
                 }
                 val id = assistantMessageId
                 if (id != null && accumulated.isNotEmpty()) {
+                    val finalContent = accumulated.toString()
+                    _streamingAssistantMessage.value = StreamingAssistantMessage(
+                        conversationId = activeConversation.value?.id
+                            ?: _streamingAssistantMessage.value?.conversationId.orEmpty(),
+                        messageId = id,
+                        content = finalContent,
+                        tokensGenerated = lastTokens,
+                        elapsedMs = lastElapsed
+                    )
                     repository.updateStreamingAssistantMessage(
                         messageId = id,
-                        content = accumulated.toString(),
+                        content = finalContent,
                         tokenCount = lastTokens,
                         durationMs = lastElapsed
                     )
+                }
+                if (_streamingAssistantMessage.value?.messageId == id) {
+                    _streamingAssistantMessage.value = null
                 }
                 _isGenerating.value = false
             }
