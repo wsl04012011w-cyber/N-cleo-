@@ -118,10 +118,9 @@ jobs:
           test -f "$SYSROOT/usr/lib/aarch64-linux-android/libOpenCL.so"
           echo "OpenCL headers and Khronos ICD loader fallback installed in NDK sysroot."
 
-      # O sysroot só é usado no link. Android não copia automaticamente esta
-      # dependência transitiva para o APK; sem ela, System.loadLibrary falha
-      # antes mesmo de o backend CPU/GPU ser selecionado.
-      - name: Package OpenCL runtime loader in APK
+      # Empacota o ICD loader genérico como fallback da dependência dinâmica.
+      # Em aparelhos Qualcomm, a JNI tenta pré-carregar primeiro o driver Adreno do firmware.
+      - name: Package OpenCL ICD loader fallback in APK
         shell: bash
         run: |
           set -euo pipefail
