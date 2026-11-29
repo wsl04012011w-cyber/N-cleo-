@@ -600,6 +600,10 @@ class LlamaCppInferenceEngine(
                 lastLoadedExtraBufts = rc.useExtraBufts
                 lastLoadedMlock = rc.useMlock
                 refreshCapabilitiesFromNative()
+                val effectiveThinkingMode = resolveEffectiveThinkingMode(
+                    request.thinkingMode,
+                    _thinkingCapability.value
+                )
 
                 if (decodedImages.isNotEmpty() && !_visionReady.value) {
                     _status.value = EngineState.READY
@@ -796,7 +800,7 @@ class LlamaCppInferenceEngine(
 
                 NucleoLogger.i(
                     "Inference",
-                    "Disparando nativeGenerateStream final: msgs=${roles.size}, imgs=${decodedImages.size}, promptChars=${contents.sumOf { it.length }}, temp=${request.parameters.temperature}, maxTokens=${request.parameters.maxTokens}, thinking=${request.thinkingMode}, jinja=${rc.useJinjaTemplate}"
+                    "Disparando nativeGenerateStream final: msgs=${roles.size}, imgs=${decodedImages.size}, promptChars=${contents.sumOf { it.length }}, temp=${request.parameters.temperature}, maxTokens=${request.parameters.maxTokens}, thinking=$effectiveThinkingMode, jinja=${rc.useJinjaTemplate}"
                 )
 
                 val firstTokenReceived = AtomicBoolean(false)
@@ -886,7 +890,7 @@ class LlamaCppInferenceEngine(
                         topK = request.parameters.topK,
                         repeatPenalty = request.parameters.repeatPenalty,
                         maxTokens = request.parameters.maxTokens,
-                        thinkingMode = request.thinkingMode,
+                        thinkingMode = effectiveThinkingMode,
                         useJinja = rc.useJinjaTemplate,
                         imageRgbs = imageRgbs,
                         imageWidths = imageWidths,
