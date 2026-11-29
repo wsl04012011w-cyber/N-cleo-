@@ -300,16 +300,17 @@ class NucleoViewModel(
         _selectedConversationId.value = null
         viewModelScope.launch {
             val assistant = withAssistant ?: repository.getDefaultAssistant()
+            val savedPrefs = repository.preferencesFlow.first()
             _draftNewChatConfig.value = DraftNewChatConfig(
                 assistantId = assistant.id,
                 assistantName = assistant.name,
-                systemPrompt = assistant.systemPrompt,
+                systemPrompt = savedPrefs.draftSystemPrompt.ifBlank { assistant.systemPrompt },
                 parameters = GenerationParameters(
-                    temperature = assistant.defaultTemperature,
-                    topP = assistant.defaultTopP,
-                    topK = assistant.defaultTopK,
-                    repeatPenalty = assistant.defaultRepeatPenalty,
-                    maxTokens = preferences.value.defaultMaxTokens
+                    temperature = savedPrefs.draftTemperature,
+                    topP = savedPrefs.draftTopP,
+                    topK = savedPrefs.draftTopK,
+                    repeatPenalty = savedPrefs.draftRepeatPenalty,
+                    maxTokens = savedPrefs.defaultMaxTokens
                 )
             )
         }
