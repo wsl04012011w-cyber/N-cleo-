@@ -12,8 +12,8 @@ on:
         required: false
         default: "master"
         type: string
-      enable_vulkan:
-        description: "Habilitar backend GPU Vulkan (experimental no Android)"
+      enable_opencl:
+        description: "Habilitar backend GPU OpenCL para Adreno"
         required: false
         default: true
         type: boolean
@@ -32,7 +32,7 @@ on:
           - debug
 
 concurrency:
-  group: android-llamacpp-vulkan-${{ github.ref }}
+  group: android-llamacpp-opencl-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -92,11 +92,13 @@ jobs:
             "ndk;${ANDROID_NDK_VERSION}" \
             "cmake;${CMAKE_VERSION}"
 
-      - name: Install Vulkan build dependencies
-        if: github.event_name != 'workflow_dispatch' || inputs.enable_vulkan
+      - name: Prepare Qualcomm OpenCL SDK for Android
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libvulkan-dev glslc spirv-headers
+          mkdir -p "$RUNNER_TEMP/snapdragon-sdk"
+          docker run --rm -v "$RUNNER_TEMP/snapdragon-sdk:/out" ghcr.io/snapdragon-toolchain/arm64-android:v0.7 \
+            bash -lc 'test -n "$OPENCL_SDK_ROOT" && cp -a "$OPENCL_SDK_ROOT" /out/opencl'
+          echo "OPENCL_SDK_ROOT=$RUNNER_TEMP/snapdragon-sdk/opencl" >> "$GITHUB_ENV"
+          echo "CMAKE_PREFIX_PATH=$RUNNER_TEMP/snapdragon-sdk/opencl" >> "$GITHUB_ENV"
 
       - name: Setup Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
@@ -124,9 +126,9 @@ jobs:
         run: |
           VARIANT="${{ inputs.build_variant || 'release' }}"
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            VULKAN_FLAG="${{ inputs.enable_vulkan }}"
+            OPENCL_FLAG="${{ inputs.enable_opencl }}"
           else
-            VULKAN_FLAG="true"
+            OPENCL_FLAG="true"
           fi
           MTMD_FLAG="${{ inputs.enable_mtmd != false }}"
 
@@ -151,15 +153,15 @@ jobs:
 
           gradle "$GRADLE_TASK" \
             -PenableLlamaCpp=true \
-            -PenableVulkan="$VULKAN_FLAG" \
+            -PenableOpenCL="$OPENCL_FLAG" \
             -PenableMtmd="$MTMD_FLAG" \
             -PllamaCppDir="$GITHUB_WORKSPACE/third_party/llama.cpp" \
             --no-daemon --stacktrace
 
       - name: Verify native library inside APK
         run: |
-          echo "=== CMakeCache (CMAKE_BUILD_TYPE / flags / ggml-cpu) ==="
-          find app/.cxx -name "CMakeCache.txt" -exec grep -E "CMAKE_BUILD_TYPE:|CMAKE_C_FLAGS(_DEBUG|_RELEASE)?:|CMAKE_CXX_FLAGS(_DEBUG|_RELEASE)?:|GGML_CPU_ARM_ARCH:|GGML_CPU_KLEIDIAI:|NUCLEO_ENABLE_MTMD:|NUCLEO_ENABLE_VULKAN:|GGML_VULKAN:" {} + || true
+          echo "=== CMakeCache (CMAKE_BUILD_TYPE / OpenCL / ggml-cpu) ==="
+          find app/.cxx -name "CMakeCache.txt" -exec grep -E "CMAKE_BUILD_TYPE:|CMAKE_C_FLAGS(_DEBUG|_RELEASE)?:|CMAKE_CXX_FLAGS(_DEBUG|_RELEASE)?:|GGML_CPU_ARM_ARCH:|GGML_CPU_KLEIDIAI:|NUCLEO_ENABLE_MTMD:|NUCLEO_ENABLE_OPENCL:|GGML_OPENCL:" {} + || true
           echo "=== Flags de compilação do ggml-cpu (build.ninja) ==="
           find app/.cxx -name "build.ninja" -exec grep -A 4 "ggml-cpu" {} + | head -n 45 || true
           echo "=== Tamanho .so antes e depois do strip ==="
