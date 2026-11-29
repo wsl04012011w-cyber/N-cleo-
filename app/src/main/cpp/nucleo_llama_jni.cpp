@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "llama.h"
+#include "ggml-cpu.h"
 #ifdef NUCLEO_HAS_LLAMA_COMMON
 #include "chat.h"
 #endif
@@ -93,6 +94,7 @@ void nucleo_llama_log_callback(ggml_log_level level, const char * text, void * /
 std::mutex g_engine_mutex;
 llama_model * g_model = nullptr;
 llama_context * g_ctx = nullptr;
+ggml_threadpool_t g_threadpool = nullptr;
 std::string g_loaded_model_path;
 int32_t g_loaded_ctx_size = 0;
 std::string g_loaded_kv_type_k = "F16";
@@ -204,6 +206,16 @@ void free_mmproj_locked() {
 }
 #endif
 
+void destroy_threadpool_locked() {
+    if (g_ctx != nullptr && g_threadpool != nullptr) {
+        llama_detach_threadpool(g_ctx);
+    }
+    if (g_threadpool != nullptr) {
+        ggml_threadpool_free(g_threadpool);
+        g_threadpool = nullptr;
+    }
+}
+
 void unload_locked() {
 #ifdef NUCLEO_HAS_MTMD
     free_mmproj_locked();
@@ -212,6 +224,7 @@ void unload_locked() {
     g_cached_chat_templates.reset();
 #endif
     free_cached_sampler_locked();
+    destroy_threadpool_locked();
     if (g_ctx != nullptr) {
         llama_free(g_ctx);
         g_ctx = nullptr;
@@ -348,6 +361,44 @@ private:
     bool active_ = false;
     int pinned_count_ = 0;
 };
+
+void attach_persistent_threadpool_locked(int32_t n_threads, bool pin_affinity) {
+    if (g_ctx == nullptr || g_threadpool != nullptr) {
+        return;
+    }
+
+    auto params = ggml_threadpool_params_default(std::max<int32_t>(1, n_threads));
+    bool strict_big_core_affinity = false;
+
+    if (pin_affinity) {
+        const auto big_ids = detect_big_core_ids();
+        if (!big_ids.empty() && n_threads <= static_cast<int32_t>(big_ids.size())) {
+            std::memset(params.cpumask, 0, sizeof(params.cpumask));
+            for (const int cpu_id : big_ids) {
+                if (cpu_id >= 0 && cpu_id < GGML_MAX_N_THREADS) {
+                    params.cpumask[cpu_id] = true;
+                }
+            }
+            params.strict_cpu = true;
+            strict_big_core_affinity = true;
+        }
+    }
+
+    g_threadpool = ggml_threadpool_new(&params);
+    if (g_threadpool == nullptr) {
+        LOGI("Não foi possível criar threadpool GGML persistente; mantendo fallback automático do llama.cpp");
+        return;
+    }
+
+    llama_attach_threadpool(g_ctx, g_threadpool, g_threadpool);
+    LOGI(
+        "Threadpool GGML persistente conectado: threads=%d, big_core_mask=%d, strict_cpu=%d, poll=%u",
+        params.n_threads,
+        strict_big_core_affinity ? 1 : 0,
+        params.strict_cpu ? 1 : 0,
+        params.poll
+    );
+}
 
 bool verify_gguf_file(const std::string & path, uint64_t & out_size_bytes) {
     out_size_bytes = 0;
@@ -1169,6 +1220,7 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
              kv_k_label.c_str(), kv_v_label.c_str(),
              g_loaded_fa_mode.c_str(), fa_label.c_str(),
              resolved_threads);
+        destroy_threadpool_locked();
         if (g_ctx != nullptr) {
             llama_free(g_ctx);
             g_ctx = nullptr;
@@ -1276,6 +1328,8 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
         return JNI_FALSE;
     }
 
+    attach_persistent_threadpool_locked(resolved_threads, pin_affinity);
+
     const auto ctx_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - ctx_t0
     ).count();
@@ -1299,7 +1353,7 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
     }
 #endif
 
-    LOGI("Contexto criado em %lld ms (n_ctx=%d, n_batch=%u, n_ubatch=%u, kv_k=%s, kv_v=%s, fa=%s, threads=%d/%d, affinity=%d[%d], big_cores=%d, hw_cores=%u)",
+    LOGI("Contexto criado em %lld ms (n_ctx=%d, n_batch=%u, n_ubatch=%u, kv_k=%s, kv_v=%s, fa=%s, threads=%d/%d, persistent_pool=%d, affinity=%d[%d], big_cores=%d, hw_cores=%u)",
          static_cast<long long>(ctx_ms),
          effective_ctx,
          cparams.n_batch,
@@ -1309,6 +1363,7 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
          fa_label.c_str(),
          cparams.n_threads,
          cparams.n_threads_batch,
+         g_threadpool != nullptr ? 1 : 0,
          affinity_guard.is_active() ? 1 : 0,
          affinity_guard.pinned_count(),
          detect_big_core_count(),
