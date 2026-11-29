@@ -92,16 +92,16 @@ jobs:
             "ndk;${ANDROID_NDK_VERSION}" \
             "cmake;${CMAKE_VERSION}"
 
-      - name: Install OpenCL headers and ICD loader into Android NDK
+      - name: Install OpenCL headers and link-time stub into Android NDK
         shell: bash
         run: |
           NDK_PATH="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
           SYSROOT="$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
           mkdir -p "$SYSROOT/usr/include" "$SYSROOT/usr/lib/aarch64-linux-android"
 
-          # The Android toolchain image installs OpenCL into its bundled NDK
-          # sysroot. OPENCL_SDK_ROOT is only exported by the Linux image, not
-          # by arm64-android, so copy the actual Android headers/loader instead.
+          # Copy headers and the link-time libOpenCL stub into the NDK sysroot.
+          # IMPORTANT: this stub is for linking only. Never package it in the APK:
+          # Android must resolve libOpenCL.so to the OEM Adreno runtime on the device.
           docker run --rm \
             -v "$SYSROOT:/host-sysroot" \
             ghcr.io/snapdragon-toolchain/arm64-android:v0.7 \
@@ -116,24 +116,7 @@ jobs:
 
           test -f "$SYSROOT/usr/include/CL/cl.h"
           test -f "$SYSROOT/usr/lib/aarch64-linux-android/libOpenCL.so"
-          echo "OpenCL headers and Khronos ICD loader fallback installed in NDK sysroot."
-
-      # Empacota o ICD loader genérico como fallback da dependência dinâmica.
-      # Em aparelhos Qualcomm, a JNI tenta pré-carregar primeiro o driver Adreno do firmware.
-      - name: Package OpenCL ICD loader fallback in APK
-        shell: bash
-        run: |
-          set -euo pipefail
-          OPENCL_LOADER="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libOpenCL.so"
-          NDK_LLVM_READelf="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
-
-          test -s "$OPENCL_LOADER"
-          "$NDK_LLVM_READelf" -h "$OPENCL_LOADER" | grep -q "Machine:.*AArch64"
-
-          mkdir -p app/src/main/jniLibs/arm64-v8a
-          install -m 0644 "$OPENCL_LOADER" app/src/main/jniLibs/arm64-v8a/libOpenCL.so
-          echo "OpenCL ICD loader fallback preparado: app/src/main/jniLibs/arm64-v8a/libOpenCL.so"
-          ls -lh app/src/main/jniLibs/arm64-v8a/libOpenCL.so
+          echo "OpenCL headers and link-time stub installed in NDK sysroot only."
 
       - name: Setup Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
@@ -210,7 +193,15 @@ jobs:
           echo "=== Verificação obrigatória das bibliotecas nativas ==="
           APK_ENTRIES="$(unzip -Z1 "$APK_PATH")"
           grep -Fx "lib/arm64-v8a/libnucleo_llama.so" <<< "$APK_ENTRIES"
-          grep -Fx "lib/arm64-v8a/libOpenCL.so" <<< "$APK_ENTRIES"
+          if grep -Fxq "lib/arm64-v8a/libOpenCL.so" <<< "$APK_ENTRIES"; then
+            echo "::error::The NDK OpenCL link stub must not be packaged; it shadows the OEM Adreno runtime."
+            exit 1
+          fi
+
+          APK_NATIVE="$RUNNER_TEMP/libnucleo_llama.so"
+          unzip -p "$APK_PATH" lib/arm64-v8a/libnucleo_llama.so > "$APK_NATIVE"
+          OPENCL_NEEDED="$("$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d "$APK_NATIVE" | grep "Shared library: \\[libOpenCL.so\\]")"
+          echo "Runtime dependency expected from Android/OEM: $OPENCL_NEEDED"
 
           echo "=== Top 15 maiores entradas do APK ==="
           unzip -lv "$APK_PATH" | sort -k1 -rn | head -n 15
