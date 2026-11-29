@@ -691,16 +691,25 @@ fun AtomicMessageItem(
                     )
                 }
             } else if (split.mainBody.isNotBlank()) {
-                MarkdownFormattedText(
-                    markdown = split.mainBody,
-                    appendCursor = if (isCurrentlyStreaming) {
-                        if (cursorAlpha > 0.5f) " ▌" else " "
-                    } else {
-                        ""
-                    },
-                    baseStyle = MaterialTheme.typography.bodyLarge,
-                    textColor = MaterialTheme.colorScheme.onBackground
-                )
+                val cursorSuffix = if (isCurrentlyStreaming) {
+                    if (cursorAlpha > 0.5f) " ▌" else " "
+                } else {
+                    ""
+                }
+                if (isCurrentlyStreaming) {
+                    // Evita reprocessar todo o Markdown a cada atualização do stream.
+                    Text(
+                        text = split.mainBody + cursorSuffix,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                } else {
+                    MarkdownFormattedText(
+                        markdown = split.mainBody,
+                        baseStyle = MaterialTheme.typography.bodyLarge,
+                        textColor = MaterialTheme.colorScheme.onBackground
+                    )
+                }
             }
 
             val telemetryText = remember(message.tokenCountEstimate, message.durationMs, showTelemetry) {
