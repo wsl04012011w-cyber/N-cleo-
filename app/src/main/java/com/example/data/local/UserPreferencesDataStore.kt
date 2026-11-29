@@ -24,7 +24,8 @@ data class UserPreferences(
     val threadCountOverride: Int = 0,
     val pinBigCoresAffinity: Boolean = true,
     val useExtraBufts: Boolean = true,
-    val useMlock: Boolean = false
+    val useMlock: Boolean = false,
+    val streamingUpdateIntervalMs: Int = 1000
 )
 
 class UserPreferencesDataStore(private val context: Context) {
@@ -42,6 +43,7 @@ class UserPreferencesDataStore(private val context: Context) {
         val PIN_BIG_CORES_AFFINITY = booleanPreferencesKey("pin_big_cores_affinity")
         val USE_EXTRA_BUFTS = booleanPreferencesKey("use_extra_bufts")
         val USE_MLOCK = booleanPreferencesKey("use_mlock")
+        val STREAMING_UPDATE_INTERVAL_MS = intPreferencesKey("streaming_update_interval_ms")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.dataStore.data.map { prefs ->
@@ -59,7 +61,8 @@ class UserPreferencesDataStore(private val context: Context) {
             threadCountOverride = (prefs[Keys.THREAD_COUNT_OVERRIDE] ?: 0).coerceIn(0, 16),
             pinBigCoresAffinity = prefs[Keys.PIN_BIG_CORES_AFFINITY] ?: true,
             useExtraBufts = prefs[Keys.USE_EXTRA_BUFTS] ?: true,
-            useMlock = prefs[Keys.USE_MLOCK] ?: false
+            useMlock = prefs[Keys.USE_MLOCK] ?: false,
+            streamingUpdateIntervalMs = (prefs[Keys.STREAMING_UPDATE_INTERVAL_MS] ?: 1000).coerceIn(100, 10_000)
         )
     }
 
@@ -73,6 +76,12 @@ class UserPreferencesDataStore(private val context: Context) {
 
     suspend fun setDefaultMaxTokens(maxTokens: Int) {
         context.dataStore.edit { it[Keys.DEFAULT_MAX_TOKENS] = maxTokens.coerceIn(256, 8192) }
+    }
+
+    suspend fun setStreamingUpdateIntervalMs(intervalMs: Int) {
+        context.dataStore.edit {
+            it[Keys.STREAMING_UPDATE_INTERVAL_MS] = intervalMs.coerceIn(100, 10_000)
+        }
     }
 
     suspend fun setEngineRuntimeSettings(
