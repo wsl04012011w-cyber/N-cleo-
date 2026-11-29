@@ -32,7 +32,7 @@ on:
           - debug
 
 concurrency:
-  group: android-llamacpp-${{ github.ref }}
+  group: android-llamacpp-vulkan-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
