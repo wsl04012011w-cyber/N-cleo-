@@ -15,7 +15,7 @@ on:
       enable_vulkan:
         description: "Habilitar backend GPU Vulkan (experimental no Android)"
         required: false
-        default: false
+        default: true
         type: boolean
       enable_mtmd:
         description: "Compilar projetor multimodal mtmd (visão)"
@@ -92,6 +92,12 @@ jobs:
             "ndk;${ANDROID_NDK_VERSION}" \
             "cmake;${CMAKE_VERSION}"
 
+      - name: Install Vulkan build dependencies
+        if: github.event_name != 'workflow_dispatch' || inputs.enable_vulkan
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan-dev glslc spirv-headers
+
       - name: Setup Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -117,7 +123,11 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           VARIANT="${{ inputs.build_variant || 'release' }}"
-          VULKAN_FLAG="${{ inputs.enable_vulkan || false }}"
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            VULKAN_FLAG="${{ inputs.enable_vulkan }}"
+          else
+            VULKAN_FLAG="true"
+          fi
           MTMD_FLAG="${{ inputs.enable_mtmd != false }}"
 
           if [ "$VARIANT" = "release" ]; then
