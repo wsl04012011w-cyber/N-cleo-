@@ -137,7 +137,7 @@ fun InferenceSettingsScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding()
-            .navigationBarsPadding(),
+            .navigationBarsPadding()\n            .imePadding(),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Column(modifier = Modifier.widthIn(max = 720.dp)) {
@@ -516,7 +516,7 @@ private fun BackendAndMmapCard(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Text(
-                                text = mode,
+                                text = if (mode == "GPU") "GPU · OpenCL" else mode,
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                 color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer
