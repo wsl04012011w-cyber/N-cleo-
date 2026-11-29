@@ -21,7 +21,8 @@ object LlamaCppNativeBridge {
      * Pré-carrega a biblioteca do sistema para que a dependência libOpenCL.so
      * de libnucleo_llama seja resolvida pelo driver do fabricante quando disponível.
      */
-    @Suppress("unused")\n    private val preloadedOpenClDriverPath: String? = preloadVendorOpenClDriver()
+    @Suppress("unused")
+    private val preloadedOpenClDriverPath: String? = preloadVendorOpenClDriver()
 
     private fun preloadVendorOpenClDriver(): String? {
         val isArm64 = Build.SUPPORTED_ABIS.any { it == "arm64-v8a" } ||
