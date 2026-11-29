@@ -13,7 +13,7 @@ if(NOT EXISTS "${LLAMA_CPP_DIR}/CMakeLists.txt")
     message(FATAL_ERROR "llama.cpp não encontrado em: ${LLAMA_CPP_DIR}")
 endif()
 
-option(NUCLEO_ENABLE_VULKAN "Habilitar backend Vulkan no ggml/llama.cpp" OFF)
+option(NUCLEO_ENABLE_OPENCL "Habilitar backend OpenCL para GPUs Adreno" ON)
 option(NUCLEO_ENABLE_MTMD "Compilar suporte multimodal (libmtmd) para imagens" ON)
 
 # ==============================================================================
@@ -43,7 +43,7 @@ endif()
 
 # 4. Habilita 'common' (para parser Jinja/minja em chat.h) e desativa backends/binários não usados
 set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
-set(GGML_OPENCL OFF CACHE BOOL "" FORCE)
+set(GGML_OPENCL ${NUCLEO_ENABLE_OPENCL} CACHE BOOL "" FORCE)
 set(GGML_HEXAGON OFF CACHE BOOL "" FORCE)
 set(GGML_CUDA OFF CACHE BOOL "" FORCE)
 set(GGML_BLAS OFF CACHE BOOL "" FORCE)
@@ -64,21 +64,7 @@ set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 
-if(NUCLEO_ENABLE_VULKAN)
-    set(GGML_VULKAN ON CACHE BOOL "" FORCE)
-    if(ANDROID)
-        # Use the Android NDK Vulkan headers/loader, but host glslc and SPIRV-Headers
-        # for shader generation during cross-compilation.
-        set(Vulkan_INCLUDE_DIR "${CMAKE_SYSROOT}/usr/include" CACHE PATH "" FORCE)
-        find_library(NUCLEO_ANDROID_VULKAN_LIBRARY NAMES vulkan REQUIRED)
-        set(Vulkan_LIBRARY "${NUCLEO_ANDROID_VULKAN_LIBRARY}" CACHE FILEPATH "" FORCE)
-        if(EXISTS "/usr/share/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake")
-            set(SPIRV-Headers_DIR "/usr/share/cmake/SPIRV-Headers" CACHE PATH "" FORCE)
-        endif()
-    endif()
-else()
-    set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
-endif()
+set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
 
 add_subdirectory("${LLAMA_CPP_DIR}" llama.cpp EXCLUDE_FROM_ALL)
 
