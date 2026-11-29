@@ -122,6 +122,7 @@ class NucleoRepository(
     }
 
     suspend fun selectModelSlot(slotId: String) {
+        inferenceEngine.clearThinkingCapability()
         NucleoLogger.i("Models", "Selecionando modelo ativo: $slotId")
         modelSlotDao.clearActive()
         modelSlotDao.markActive(slotId)
@@ -161,6 +162,7 @@ class NucleoRepository(
             modelId = slot.id,
             url = slot.downloadUrl
         ) { localPath, totalBytes ->
+            inferenceEngine.clearThinkingCapability()
             modelSlotDao.updateInstallState(
                 id = slot.id,
                 installed = true,
@@ -285,6 +287,7 @@ class NucleoRepository(
             modelId = id,
             sourceUri = sourceUri,
             onCompleted = { localPath, totalBytes ->
+                inferenceEngine.clearThinkingCapability()
                 modelSlotDao.updateInstallState(
                     id = id,
                     installed = true,
