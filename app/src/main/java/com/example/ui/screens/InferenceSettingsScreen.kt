@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
@@ -43,6 +44,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -69,6 +71,7 @@ import com.example.ui.components.NucleoIcons
 import com.example.ui.viewmodel.NucleoViewModel
 import java.util.Locale
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
 
 @Composable
 fun InferenceSettingsScreen(
@@ -132,12 +135,46 @@ fun InferenceSettingsScreen(
         mutableIntStateOf(preferences.streamingUpdateIntervalMs)
     }
 
+    LaunchedEffect(
+        promptText, temperature, repeatPenalty, topP, topK, maxTokens,
+        kvTypeK, kvTypeV, flashAttentionMode, useJinjaTemplate, contextLength,
+        threadCountOverride, pinBigCoresAffinity, useExtraBufts, useMlock,
+        useMmap, backendMode
+    ) {
+        delay(450)
+        viewModel.setDefaultMaxTokens(maxTokens)
+        viewModel.setEngineRuntimeSettings(
+            kvCacheTypeK = kvTypeK,
+            kvCacheTypeV = kvTypeV,
+            flashAttentionMode = flashAttentionMode,
+            useJinjaTemplate = useJinjaTemplate,
+            contextLength = contextLength,
+            threadCountOverride = threadCountOverride,
+            pinBigCoresAffinity = pinBigCoresAffinity,
+            useExtraBufts = useExtraBufts,
+            useMlock = useMlock,
+            useMmap = useMmap,
+            backendMode = backendMode
+        )
+        viewModel.applyPromptAndParameters(
+            systemPrompt = promptText,
+            params = GenerationParameters(
+                temperature = temperature,
+                topP = topP,
+                topK = topK,
+                repeatPenalty = repeatPenalty,
+                maxTokens = maxTokens
+            )
+        )
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding()
-            .navigationBarsPadding()\n            .imePadding(),
+            .navigationBarsPadding()
+            .imePadding(),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Column(modifier = Modifier.widthIn(max = 720.dp)) {
