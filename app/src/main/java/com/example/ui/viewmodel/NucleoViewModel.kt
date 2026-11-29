@@ -476,9 +476,10 @@ class NucleoViewModel(
                     "auto"
                 }
 
-                // Atualiza o estado em memória a 10 fps; persiste no Room uma vez por segundo.
-                var lastUiFlushMs = 0L
-                var lastDbFlushMs = System.currentTimeMillis()
+                // Atualiza a tela no máximo uma vez por segundo; checkpoint no Room a cada 5 s.
+                // A resposta final sempre é persistida imediatamente no bloco finally.
+                var lastUiFlushMs = System.currentTimeMillis()
+                var lastDbFlushMs = lastUiFlushMs
                 repository.streamInference(
                     conversation = conversation,
                     userPrompt = effectivePrompt,
@@ -513,7 +514,7 @@ class NucleoViewModel(
 
                     val now = System.currentTimeMillis()
                     val shouldUpdateUi = chunk.isFinished ||
-                        (accumulated.isNotEmpty() && now - lastUiFlushMs >= 100L)
+                        (accumulated.isNotEmpty() && now - lastUiFlushMs >= 1_000L)
                     if (shouldUpdateUi) {
                         lastUiFlushMs = now
                         _streamingAssistantMessage.value = StreamingAssistantMessage(
@@ -526,7 +527,7 @@ class NucleoViewModel(
                     }
 
                     val shouldPersist = chunk.isFinished ||
-                        (accumulated.isNotEmpty() && now - lastDbFlushMs >= 1_000L)
+                        (accumulated.isNotEmpty() && now - lastDbFlushMs >= 5_000L)
                     if (shouldPersist && accumulated.isNotEmpty()) {
                         lastDbFlushMs = now
                         repository.updateStreamingAssistantMessage(
