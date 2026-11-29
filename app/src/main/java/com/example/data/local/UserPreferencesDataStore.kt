@@ -3,6 +3,7 @@ package com.example.data.local
 import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -27,7 +28,12 @@ data class UserPreferences(
     val useMlock: Boolean = false,
     val useMmap: Boolean = true,
     val backendMode: String = "CPU",
-    val streamingUpdateIntervalMs: Int = 1000
+    val streamingUpdateIntervalMs: Int = 1000,
+    val draftSystemPrompt: String = "",
+    val draftTemperature: Float = 0.7f,
+    val draftTopP: Float = 0.9f,
+    val draftTopK: Int = 40,
+    val draftRepeatPenalty: Float = 1.1f
 )
 
 class UserPreferencesDataStore(private val context: Context) {
@@ -48,6 +54,11 @@ class UserPreferencesDataStore(private val context: Context) {
         val USE_MMAP = booleanPreferencesKey("use_mmap")
         val BACKEND_MODE = stringPreferencesKey("backend_mode")
         val STREAMING_UPDATE_INTERVAL_MS = intPreferencesKey("streaming_update_interval_ms")
+        val DRAFT_SYSTEM_PROMPT = stringPreferencesKey("draft_system_prompt")
+        val DRAFT_TEMPERATURE = floatPreferencesKey("draft_temperature")
+        val DRAFT_TOP_P = floatPreferencesKey("draft_top_p")
+        val DRAFT_TOP_K = intPreferencesKey("draft_top_k")
+        val DRAFT_REPEAT_PENALTY = floatPreferencesKey("draft_repeat_penalty")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.dataStore.data.map { prefs ->
@@ -68,7 +79,12 @@ class UserPreferencesDataStore(private val context: Context) {
             useMlock = prefs[Keys.USE_MLOCK] ?: false,
             useMmap = prefs[Keys.USE_MMAP] ?: true,
             backendMode = (prefs[Keys.BACKEND_MODE] ?: "CPU").uppercase().let { if (it == "GPU") "GPU" else "CPU" },
-            streamingUpdateIntervalMs = (prefs[Keys.STREAMING_UPDATE_INTERVAL_MS] ?: 1000).coerceIn(100, 10_000)
+            streamingUpdateIntervalMs = (prefs[Keys.STREAMING_UPDATE_INTERVAL_MS] ?: 1000).coerceIn(100, 10_000),
+            draftSystemPrompt = prefs[Keys.DRAFT_SYSTEM_PROMPT] ?: "",
+            draftTemperature = (prefs[Keys.DRAFT_TEMPERATURE] ?: 0.7f).coerceIn(0f, 2f),
+            draftTopP = (prefs[Keys.DRAFT_TOP_P] ?: 0.9f).coerceIn(0.1f, 1f),
+            draftTopK = (prefs[Keys.DRAFT_TOP_K] ?: 40).coerceIn(1, 100),
+            draftRepeatPenalty = (prefs[Keys.DRAFT_REPEAT_PENALTY] ?: 1.1f).coerceIn(1f, 1.5f)
         )
     }
 
@@ -82,6 +98,22 @@ class UserPreferencesDataStore(private val context: Context) {
 
     suspend fun setDefaultMaxTokens(maxTokens: Int) {
         context.dataStore.edit { it[Keys.DEFAULT_MAX_TOKENS] = maxTokens.coerceIn(256, 8192) }
+    }
+
+    suspend fun setDraftGenerationSettings(
+        systemPrompt: String,
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        repeatPenalty: Float
+    ) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.DRAFT_SYSTEM_PROMPT] = systemPrompt
+            prefs[Keys.DRAFT_TEMPERATURE] = temperature.coerceIn(0f, 2f)
+            prefs[Keys.DRAFT_TOP_P] = topP.coerceIn(0.1f, 1f)
+            prefs[Keys.DRAFT_TOP_K] = topK.coerceIn(1, 100)
+            prefs[Keys.DRAFT_REPEAT_PENALTY] = repeatPenalty.coerceIn(1f, 1.5f)
+        }
     }
 
     suspend fun setStreamingUpdateIntervalMs(intervalMs: Int) {
