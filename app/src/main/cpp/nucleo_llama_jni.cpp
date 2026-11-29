@@ -1190,7 +1190,7 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
     const bool gpu_offload_supported = llama_supports_gpu_offload();
     const bool use_gpu_backend = request_gpu_backend && gpu_offload_supported;
     if (request_gpu_backend && !gpu_offload_supported) {
-        LOGE("Backend GPU solicitado, mas este APK não tem backend GPU compilado. Continuando em CPU.");
+        LOGE("GPU solicitada, mas nenhum dispositivo OpenCL ficou disponível em tempo de execução. Verifique o driver OpenCL Qualcomm pré-carregado. Continuando em CPU.");
     }
 
     if (g_model != nullptr && g_ctx != nullptr &&
