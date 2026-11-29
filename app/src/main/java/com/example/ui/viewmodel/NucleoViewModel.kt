@@ -23,7 +23,10 @@ import com.example.ui.theme.AppThemeMode
 import com.example.util.NucleoLogger
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -32,6 +35,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
@@ -558,19 +562,30 @@ class NucleoViewModel(
                 val id = assistantMessageId
                 if (id != null && accumulated.isNotEmpty()) {
                     val finalContent = accumulated.toString()
-                    if (_streamingAssistantMessage.value?.messageId == id) {
-                        _streamingAssistantMessage.value = _streamingAssistantMessage.value?.copy(
+                    val streamSnapshot = _streamingAssistantMessage.value
+                        ?.takeIf { it.messageId == id }
+                    if (streamSnapshot != null) {
+                        _streamingAssistantMessage.value = streamSnapshot.copy(
                             content = finalContent,
                             tokensGenerated = lastTokens,
                             elapsedMs = lastElapsed
                         )
                     }
-                    repository.updateStreamingAssistantMessage(
-                        messageId = id,
-                        content = finalContent,
-                        tokenCount = lastTokens,
-                        durationMs = lastElapsed
-                    )
+                    withContext(NonCancellable) {
+                        repository.updateStreamingAssistantMessage(
+                            messageId = id,
+                            content = finalContent,
+                            tokenCount = lastTokens,
+                            durationMs = lastElapsed
+                        )
+                        if (streamSnapshot != null) {
+                            withTimeoutOrNull(1_000L) {
+                                repository.observeMessages(streamSnapshot.conversationId).first { rows ->
+                                    rows.any { it.id == id && it.content == finalContent }
+                                }
+                            }
+                        }
+                    }
                 }
                 if (_streamingAssistantMessage.value?.messageId == id) {
                     _streamingAssistantMessage.value = null
