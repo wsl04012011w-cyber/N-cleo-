@@ -78,25 +78,8 @@ fun ChatScreen(
     val activeConversation by viewModel.activeConversation.collectAsStateWithLifecycle()
     val messages by viewModel.activeMessages.collectAsStateWithLifecycle()
     val streamingAssistantMessage by viewModel.streamingAssistantMessage.collectAsStateWithLifecycle()
-    val displayedMessages = remember(messages, streamingAssistantMessage, activeConversation?.id) {
-        val stream = streamingAssistantMessage?.takeIf {
-            it.conversationId == activeConversation?.id
-        }
-        if (stream == null) {
-            messages
-        } else {
-            messages.map { message ->
-                if (message.id == stream.messageId) {
-                    message.copy(
-                        content = stream.content,
-                        tokenCountEstimate = stream.tokensGenerated,
-                        durationMs = stream.elapsedMs
-                    )
-                } else {
-                    message
-                }
-            }
-        }
+    val activeStreamingMessage = streamingAssistantMessage?.takeIf {
+        it.conversationId == activeConversation?.id
     }
     val conversations by viewModel.allConversations.collectAsStateWithLifecycle()
     val assistants by viewModel.allAssistants.collectAsStateWithLifecycle()
@@ -170,7 +153,8 @@ fun ChatScreen(
     }
 
     LaunchedEffect(
-        displayedMessages.lastOrNull()?.content?.length,
+        messages.lastOrNull()?.content?.length,
+        activeStreamingMessage?.content?.length,
         promptProgress?.processedTokens,
         isGenerating
     ) {
@@ -236,10 +220,19 @@ fun ChatScreen(
                             verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
                             itemsIndexed(
-                                items = displayedMessages,
+                                items = messages,
                                 key = { _, msg -> msg.id }
-                            ) { index, message ->
-                                val isStreamingThis = isGenerating && index == displayedMessages.lastIndex
+                            ) { index, storedMessage ->
+                                val message = if (activeStreamingMessage?.messageId == storedMessage.id) {
+                                    storedMessage.copy(
+                                        content = activeStreamingMessage.content,
+                                        tokenCountEstimate = activeStreamingMessage.tokensGenerated,
+                                        durationMs = activeStreamingMessage.elapsedMs
+                                    )
+                                } else {
+                                    storedMessage
+                                }
+                                val isStreamingThis = isGenerating && index == messages.lastIndex
                                 AtomicMessageItem(
                                     message = message,
                                     isCurrentlyStreaming = isStreamingThis,
