@@ -92,7 +92,7 @@ jobs:
             "ndk;${ANDROID_NDK_VERSION}" \
             "cmake;${CMAKE_VERSION}"
 
-      - name: Install Qualcomm OpenCL headers and loader into Android NDK
+      - name: Install OpenCL headers and ICD loader into Android NDK
         shell: bash
         run: |
           NDK_PATH="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
@@ -116,7 +116,7 @@ jobs:
 
           test -f "$SYSROOT/usr/include/CL/cl.h"
           test -f "$SYSROOT/usr/lib/aarch64-linux-android/libOpenCL.so"
-          echo "OpenCL Android headers and loader installed in NDK sysroot."
+          echo "OpenCL headers and Khronos ICD loader fallback installed in NDK sysroot."
 
       # O sysroot só é usado no link. Android não copia automaticamente esta
       # dependência transitiva para o APK; sem ela, System.loadLibrary falha
@@ -133,7 +133,7 @@ jobs:
 
           mkdir -p app/src/main/jniLibs/arm64-v8a
           install -m 0644 "$OPENCL_LOADER" app/src/main/jniLibs/arm64-v8a/libOpenCL.so
-          echo "OpenCL runtime preparado para empacotamento: app/src/main/jniLibs/arm64-v8a/libOpenCL.so"
+          echo "OpenCL ICD loader fallback preparado: app/src/main/jniLibs/arm64-v8a/libOpenCL.so"
           ls -lh app/src/main/jniLibs/arm64-v8a/libOpenCL.so
 
       - name: Setup Gradle 9.3.1
