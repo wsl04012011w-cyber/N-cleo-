@@ -480,17 +480,6 @@ fun AtomicMessageItem(
     promptProgress: PromptProcessingProgress? = null
 ) {
     val isUser = message.role == MessageRole.USER
-    val infiniteTransition = rememberInfiniteTransition(label = "stream_cursor")
-    val cursorAlpha by infiniteTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = 0.2f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 520),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "cursor_alpha"
-    )
-
     if (isUser) {
         Row(
             modifier = Modifier
@@ -563,11 +552,6 @@ fun AtomicMessageItem(
             }
         }
 
-        val showCursorInThinking = isCurrentlyStreaming &&
-            split.mainBody.isBlank() &&
-            split.collapsibleBody.isNotBlank() &&
-            split.isThinkingInProgress
-
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -629,12 +613,7 @@ fun AtomicMessageItem(
                                 .verticalScroll(thinkingScrollState)
                                 .padding(horizontal = 12.dp, vertical = 10.dp)
                         ) {
-                            val thinkingText = buildString {
-                                append(split.collapsibleBody)
-                                if (showCursorInThinking) {
-                                    append(if (cursorAlpha > 0.5f) " ▌" else " ")
-                                }
-                            }
+                            val thinkingText = split.collapsibleBody
                             Text(
                                 text = thinkingText,
                                 style = MaterialTheme.typography.bodyMedium,
@@ -691,15 +670,10 @@ fun AtomicMessageItem(
                     )
                 }
             } else if (split.mainBody.isNotBlank()) {
-                val cursorSuffix = if (isCurrentlyStreaming) {
-                    if (cursorAlpha > 0.5f) " ▌" else " "
-                } else {
-                    ""
-                }
                 if (isCurrentlyStreaming) {
                     // Evita reprocessar todo o Markdown a cada atualização do stream.
                     Text(
-                        text = split.mainBody + cursorSuffix,
+                        text = split.mainBody,
                         style = MaterialTheme.typography.bodyLarge,
                         color = MaterialTheme.colorScheme.onBackground
                     )
