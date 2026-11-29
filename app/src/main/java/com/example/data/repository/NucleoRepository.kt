@@ -412,6 +412,19 @@ class NucleoRepository(
         else String.format(Locale.US, "%.0f MB", mb)
     }
 
+    suspend fun setDraftGenerationSettings(
+        systemPrompt: String,
+        params: GenerationParameters
+    ) {
+        preferencesDataStore.setDraftGenerationSettings(
+            systemPrompt = systemPrompt,
+            temperature = params.temperature,
+            topP = params.topP,
+            topK = params.topK,
+            repeatPenalty = params.repeatPenalty
+        )
+    }
+
     suspend fun createConversation(
         assistant: AssistantPresetEntity,
         modelSlot: ModelSlotEntity,
