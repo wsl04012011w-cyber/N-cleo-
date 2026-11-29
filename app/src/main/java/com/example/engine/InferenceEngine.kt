@@ -40,7 +40,9 @@ data class EngineRuntimeConfig(
     val threadCountOverride: Int = 0, // 0 = auto (núcleos grandes)
     val pinBigCoresAffinity: Boolean = true,
     val useExtraBufts: Boolean = true,
-    val useMlock: Boolean = false
+    val useMlock: Boolean = false,
+    val useMmap: Boolean = true,
+    val backendMode: String = "CPU"
 )
 
 enum class ContextAdaptationPhase {
