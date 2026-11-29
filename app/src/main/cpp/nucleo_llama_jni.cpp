@@ -102,6 +102,8 @@ std::string g_loaded_kv_type_v = "F16";
 std::string g_loaded_fa_mode = "ENABLED";
 bool g_loaded_extra_bufts = true;
 bool g_loaded_mlock = false;
+bool g_loaded_use_mmap = true;
+bool g_loaded_gpu_requested = false;
 int32_t g_loaded_threads = 0;
 bool g_loaded_affinity = true;
 std::vector<llama_token> g_cached_tokens;
@@ -240,6 +242,8 @@ void unload_locked() {
     g_loaded_fa_mode = "ENABLED";
     g_loaded_extra_bufts = true;
     g_loaded_mlock = false;
+    g_loaded_use_mmap = true;
+    g_loaded_gpu_requested = false;
     g_loaded_threads = 0;
     g_loaded_affinity = true;
     g_cached_tokens.clear();
@@ -512,10 +516,11 @@ void configure_model_load_params(
     ModelParams & mparams,
     LoadProgressState & progress_state,
     bool enable_extra_bufts,
-    bool enable_mlock
+    bool enable_mlock,
+    bool enable_mmap
 ) {
     if constexpr (has_use_mmap<ModelParams>::value) {
-        mparams.use_mmap = true;
+        mparams.use_mmap = enable_mmap;
     }
     if constexpr (has_use_mlock<ModelParams>::value) {
         mparams.use_mlock = enable_mlock;
@@ -528,7 +533,8 @@ void configure_model_load_params(
         mparams.progress_callback_user_data = &progress_state;
     }
     LOGI(
-        "configure_model_load_params: mmap=1, mlock=%d, has_extra_bufts=%d, use_extra_bufts=%d, has_progress_cb=%d",
+        "configure_model_load_params: mmap=%d, mlock=%d, has_extra_bufts=%d, use_extra_bufts=%d, has_progress_cb=%d",
+        enable_mmap ? 1 : 0,
         enable_mlock ? 1 : 0,
         has_use_extra_bufts<ModelParams>::value ? 1 : 0,
         enable_extra_bufts ? 1 : 0,
@@ -1155,7 +1161,9 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
     jint n_ctx_requested,
     jstring jkv_type_k,
     jstring jkv_type_v,
-    jstring jfa_mode
+    jstring jfa_mode,
+    jstring jbackend_mode,
+    jboolean juse_mmap
 ) {
     std::lock_guard<std::mutex> lock(g_engine_mutex);
     ensure_backend_init();
@@ -1176,6 +1184,14 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
     const bool pin_affinity = get_env_bool("NUCLEO_AFFINITY", true);
     const bool allow_extra_bufts = get_env_bool("NUCLEO_EXTRA_BUFTS", true);
     const bool use_mlock = get_env_bool("NUCLEO_USE_MLOCK", false);
+    const bool use_mmap = (juse_mmap == JNI_TRUE);
+    const std::string backend_mode = jstring_to_std(env, jbackend_mode);
+    const bool request_gpu_backend = (backend_mode == "GPU" || backend_mode == "gpu");
+    const bool gpu_offload_supported = llama_supports_gpu_offload();
+    const bool use_gpu_backend = request_gpu_backend && gpu_offload_supported;
+    if (request_gpu_backend && !gpu_offload_supported) {
+        LOGE("Backend GPU solicitado, mas este APK não tem backend GPU compilado. Continuando em CPU.");
+    }
 
     if (g_model != nullptr && g_ctx != nullptr &&
         g_loaded_model_path == model_path &&
@@ -1186,7 +1202,9 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
         g_loaded_threads == resolved_threads &&
         g_loaded_affinity == pin_affinity &&
         g_loaded_extra_bufts == allow_extra_bufts &&
-        g_loaded_mlock == use_mlock) {
+        g_loaded_mlock == use_mlock &&
+        g_loaded_use_mmap == use_mmap &&
+        g_loaded_gpu_requested == request_gpu_backend) {
 #ifdef NUCLEO_HAS_MTMD
         if (g_loaded_mmproj_path != mmproj_path) {
             if (!mmproj_path.empty()) {
@@ -1207,7 +1225,9 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
         g_model != nullptr &&
         g_loaded_model_path == model_path &&
         g_loaded_extra_bufts == allow_extra_bufts &&
-        g_loaded_mlock == use_mlock
+        g_loaded_mlock == use_mlock &&
+        g_loaded_use_mmap == use_mmap &&
+        g_loaded_gpu_requested == request_gpu_backend
     );
     const auto load_t0 = std::chrono::steady_clock::now();
     bool active_extra_bufts = g_loaded_extra_bufts;
@@ -1257,16 +1277,26 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
 
         LoadProgressState progress_state{};
         llama_model_params mparams = llama_model_default_params();
-        configure_model_load_params(mparams, progress_state, use_extra_bufts, use_mlock);
-        mparams.n_gpu_layers = llama_supports_gpu_offload() ? 99 : 0;
+        configure_model_load_params(mparams, progress_state, use_extra_bufts, use_mlock, use_mmap);
+        mparams.n_gpu_layers = use_gpu_backend ? 99 : 0;
 
         g_model = llama_model_load_from_file(model_path.c_str(), mparams);
         if (g_model == nullptr && use_extra_bufts && !g_cancel_requested.load()) {
             LOGI("Carga com extra_bufts falhou; tentando novamente em modo low-RAM (use_extra_bufts=0)...");
             progress_state.last_pct = -1;
-            configure_model_load_params(mparams, progress_state, false, use_mlock);
+            configure_model_load_params(mparams, progress_state, false, use_mlock, use_mmap);
+            mparams.n_gpu_layers = use_gpu_backend ? 99 : 0;
             g_model = llama_model_load_from_file(model_path.c_str(), mparams);
             use_extra_bufts = false;
+        }
+        bool active_gpu_backend = use_gpu_backend;
+        if (g_model == nullptr && use_gpu_backend && !g_cancel_requested.load()) {
+            LOGE("Falha ao carregar com GPU; tentando novamente em CPU.");
+            progress_state.last_pct = -1;
+            configure_model_load_params(mparams, progress_state, use_extra_bufts, use_mlock, use_mmap);
+            mparams.n_gpu_layers = 0;
+            g_model = llama_model_load_from_file(model_path.c_str(), mparams);
+            active_gpu_backend = false;
         }
         if (g_model == nullptr) {
             if (g_cancel_requested.load()) {
@@ -1277,6 +1307,8 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
             return JNI_FALSE;
         }
         active_extra_bufts = use_extra_bufts;
+        LOGI("Backend solicitado=%s, offload_GPU=%d, mmap=%d", request_gpu_backend ? "GPU" : "CPU",
+             active_gpu_backend ? 1 : 0, use_mmap ? 1 : 0);
 
         const auto load_t1 = std::chrono::steady_clock::now();
         const auto load_ms = std::chrono::duration_cast<std::chrono::milliseconds>(load_t1 - load_t0).count();
@@ -1341,6 +1373,8 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
     g_loaded_fa_mode = fa_label;
     g_loaded_extra_bufts = active_extra_bufts;
     g_loaded_mlock = use_mlock;
+    g_loaded_use_mmap = use_mmap;
+    g_loaded_gpu_requested = request_gpu_backend;
     g_loaded_threads = resolved_threads;
     g_loaded_affinity = pin_affinity;
     g_cached_tokens.clear();
