@@ -446,9 +446,7 @@ class LlamaCppInferenceEngine(
             isModelAlreadyMapped = alreadyMapped,
             kvK = runtimeConfig.kvCacheTypeK,
             kvV = runtimeConfig.kvCacheTypeV,
-            flashAttnMode = runtimeConfig.flashAttentionMode,
-                            backendMode = runtimeConfig.backendMode,
-                            useMmap = runtimeConfig.useMmap
+            flashAttnMode = runtimeConfig.flashAttentionMode
         )
         NucleoLogger.i(
             "Inference",
