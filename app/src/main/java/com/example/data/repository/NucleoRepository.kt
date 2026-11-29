@@ -577,6 +577,9 @@ class NucleoRepository(
     suspend fun setDefaultMaxTokens(maxTokens: Int) =
         preferencesDataStore.setDefaultMaxTokens(maxTokens)
 
+    suspend fun setStreamingUpdateIntervalMs(intervalMs: Int) =
+        preferencesDataStore.setStreamingUpdateIntervalMs(intervalMs)
+
     suspend fun setEngineRuntimeSettings(
         kvCacheTypeK: String,
         kvCacheTypeV: String,
