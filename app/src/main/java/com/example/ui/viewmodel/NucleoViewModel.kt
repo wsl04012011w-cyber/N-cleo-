@@ -476,7 +476,7 @@ class NucleoViewModel(
                     "auto"
                 }
 
-                // Atualiza a tela no máximo uma vez por segundo; checkpoint no Room a cada 5 s.
+                // O intervalo da interface é configurável; o checkpoint no Room permanece a cada 5 s.
                 // A resposta final sempre é persistida imediatamente no bloco finally.
                 var lastUiFlushMs = System.currentTimeMillis()
                 var lastDbFlushMs = lastUiFlushMs
@@ -513,8 +513,9 @@ class NucleoViewModel(
                     lastElapsed = chunk.elapsedMs
 
                     val now = System.currentTimeMillis()
+                    val uiIntervalMs = preferences.value.streamingUpdateIntervalMs.coerceIn(100, 10_000)
                     val shouldUpdateUi = chunk.isFinished ||
-                        (accumulated.isNotEmpty() && now - lastUiFlushMs >= 1_000L)
+                        (accumulated.isNotEmpty() && now - lastUiFlushMs >= uiIntervalMs)
                     if (shouldUpdateUi) {
                         lastUiFlushMs = now
                         _streamingAssistantMessage.value = StreamingAssistantMessage(
@@ -780,6 +781,10 @@ class NucleoViewModel(
 
     fun setDefaultMaxTokens(maxTokens: Int) {
         viewModelScope.launch { repository.setDefaultMaxTokens(maxTokens) }
+    }
+
+    fun setStreamingUpdateIntervalMs(intervalMs: Int) {
+        viewModelScope.launch { repository.setStreamingUpdateIntervalMs(intervalMs) }
     }
 
     fun setEngineRuntimeSettings(
