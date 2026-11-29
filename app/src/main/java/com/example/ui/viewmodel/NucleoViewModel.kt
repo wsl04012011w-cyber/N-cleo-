@@ -796,7 +796,9 @@ class NucleoViewModel(
         threadCountOverride: Int = preferences.value.threadCountOverride,
         pinBigCoresAffinity: Boolean = preferences.value.pinBigCoresAffinity,
         useExtraBufts: Boolean = preferences.value.useExtraBufts,
-        useMlock: Boolean = preferences.value.useMlock
+        useMlock: Boolean = preferences.value.useMlock,
+        useMmap: Boolean = preferences.value.useMmap,
+        backendMode: String = preferences.value.backendMode
     ) {
         val prev = preferences.value
         val engineEdited = prev.kvCacheTypeK != kvCacheTypeK ||
@@ -807,7 +809,9 @@ class NucleoViewModel(
             prev.threadCountOverride != threadCountOverride ||
             prev.pinBigCoresAffinity != pinBigCoresAffinity ||
             prev.useExtraBufts != useExtraBufts ||
-            prev.useMlock != useMlock
+            prev.useMlock != useMlock ||
+            prev.useMmap != useMmap ||
+            prev.backendMode != backendMode
         viewModelScope.launch {
             repository.setEngineRuntimeSettings(
                 kvCacheTypeK = kvCacheTypeK,
@@ -818,7 +822,9 @@ class NucleoViewModel(
                 threadCountOverride = threadCountOverride,
                 pinBigCoresAffinity = pinBigCoresAffinity,
                 useExtraBufts = useExtraBufts,
-                useMlock = useMlock
+                useMlock = useMlock,
+                useMmap = useMmap,
+                backendMode = backendMode
             )
             if (engineEdited && repository.hasLoadedModel()) {
                 _pendingEngineReload.value = true
