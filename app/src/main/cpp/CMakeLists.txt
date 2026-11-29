@@ -66,6 +66,16 @@ set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 
 if(NUCLEO_ENABLE_VULKAN)
     set(GGML_VULKAN ON CACHE BOOL "" FORCE)
+    if(ANDROID)
+        # Use the Android NDK Vulkan headers/loader, but host glslc and SPIRV-Headers
+        # for shader generation during cross-compilation.
+        set(Vulkan_INCLUDE_DIR "${CMAKE_SYSROOT}/usr/include" CACHE PATH "" FORCE)
+        find_library(NUCLEO_ANDROID_VULKAN_LIBRARY NAMES vulkan REQUIRED)
+        set(Vulkan_LIBRARY "${NUCLEO_ANDROID_VULKAN_LIBRARY}" CACHE FILEPATH "" FORCE)
+        if(EXISTS "/usr/share/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake")
+            set(SPIRV-Headers_DIR "/usr/share/cmake/SPIRV-Headers" CACHE PATH "" FORCE)
+        endif()
+    endif()
 else()
     set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
 endif()
