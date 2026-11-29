@@ -177,7 +177,7 @@ fun InferenceSettingsScreen(
             .imePadding(),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Column(modifier = Modifier.widthIn(max = 720.dp)) {
+        Column(modifier = Modifier.fillMaxWidth().weight(1f).widthIn(max = 720.dp)) {
             // Top bar idêntica à captura Inference settings
             Box(
                 modifier = Modifier
