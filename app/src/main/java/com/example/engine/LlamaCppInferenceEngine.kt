@@ -204,6 +204,12 @@ class LlamaCppInferenceEngine(
     @Volatile
     private var lastLoadedMlock: Boolean = false
 
+    @Volatile
+    private var lastLoadedUseMmap: Boolean = true
+
+    @Volatile
+    private var lastLoadedBackendMode: String = "CPU"
+
     private val _status = MutableStateFlow(EngineState.READY)
     override val status: StateFlow<EngineState> = _status.asStateFlow()
 
@@ -282,6 +288,8 @@ class LlamaCppInferenceEngine(
             lastLoadedAffinity == runtimeConfig.pinBigCoresAffinity &&
             lastLoadedExtraBufts == runtimeConfig.useExtraBufts &&
             lastLoadedMlock == runtimeConfig.useMlock &&
+            lastLoadedUseMmap == runtimeConfig.useMmap &&
+            lastLoadedBackendMode == runtimeConfig.backendMode &&
             _status.value == EngineState.READY
         ) {
             NucleoLogger.i(
@@ -334,6 +342,8 @@ class LlamaCppInferenceEngine(
                             lastLoadedAffinity = runtimeConfig.pinBigCoresAffinity
                             lastLoadedExtraBufts = runtimeConfig.useExtraBufts
                             lastLoadedMlock = runtimeConfig.useMlock
+                            lastLoadedUseMmap = runtimeConfig.useMmap
+                            lastLoadedBackendMode = runtimeConfig.backendMode
                             refreshCapabilitiesFromNative()
                             if (_status.value == EngineState.INITIALIZING) {
                                 _status.value = EngineState.READY
@@ -385,6 +395,8 @@ class LlamaCppInferenceEngine(
         lastLoadedAffinity = true
         lastLoadedExtraBufts = true
         lastLoadedMlock = false
+        lastLoadedUseMmap = true
+        lastLoadedBackendMode = "CPU"
         clearThinkingCapability()
     }
 
@@ -669,8 +681,8 @@ class LlamaCppInferenceEngine(
                             kvTypeK = rc.kvCacheTypeK,
                             kvTypeV = rc.kvCacheTypeV,
                             flashAttnMode = rc.flashAttentionMode,
-                    backendMode = rc.backendMode,
-                    useMmap = rc.useMmap
+                            backendMode = rc.backendMode,
+                            useMmap = rc.useMmap
                         )
                         LlamaCppNativeBridge.drainLogsToLogger()
                         if (reconfigured) {
