@@ -89,6 +89,22 @@ data class ThinkingCapability(
     val isSupported: Boolean get() = supportedModes.isNotEmpty()
 }
 
+internal fun resolveEffectiveThinkingMode(
+    requestedMode: String,
+    capability: ThinkingCapability
+): String {
+    val supportedDefault = capability.defaultMode
+        .takeIf { it in capability.supportedModes }
+        ?: capability.supportedModes.firstOrNull()
+        ?: "off"
+
+    return if (requestedMode == "auto") {
+        supportedDefault
+    } else {
+        requestedMode.takeIf { it in capability.supportedModes } ?: supportedDefault
+    }
+}
+
 data class PromptProcessingProgress(
     val processedTokens: Int,
     val totalTokens: Int,
@@ -107,7 +123,7 @@ data class InferenceRequest(
     val attachments: List<ChatAttachment> = emptyList(),
     val modelSlot: ModelSlotEntity,
     val parameters: GenerationParameters,
-    val thinkingMode: String = "on",
+    val thinkingMode: String = "auto",
     val runtimeConfig: EngineRuntimeConfig = EngineRuntimeConfig()
 )
 
