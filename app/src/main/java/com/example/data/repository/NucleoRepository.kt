@@ -147,7 +147,9 @@ class NucleoRepository(
                 threadCountOverride = prefs.threadCountOverride,
                 pinBigCoresAffinity = prefs.pinBigCoresAffinity,
                 useExtraBufts = prefs.useExtraBufts,
-                useMlock = prefs.useMlock
+                useMlock = prefs.useMlock,
+                useMmap = prefs.useMmap,
+                backendMode = prefs.backendMode
             )
         )
     }
@@ -563,7 +565,9 @@ class NucleoRepository(
                 threadCountOverride = prefs.threadCountOverride,
                 pinBigCoresAffinity = prefs.pinBigCoresAffinity,
                 useExtraBufts = prefs.useExtraBufts,
-                useMlock = prefs.useMlock
+                useMlock = prefs.useMlock,
+                useMmap = prefs.useMmap,
+                backendMode = prefs.backendMode
             )
         )
         return inferenceEngine.generateStream(request)
@@ -589,7 +593,9 @@ class NucleoRepository(
         threadCountOverride: Int = 0,
         pinBigCoresAffinity: Boolean = true,
         useExtraBufts: Boolean = true,
-        useMlock: Boolean = false
+        useMlock: Boolean = false,
+        useMmap: Boolean = true,
+        backendMode: String = "CPU"
     ) = preferencesDataStore.setEngineRuntimeSettings(
         kvCacheTypeK = kvCacheTypeK,
         kvCacheTypeV = kvCacheTypeV,
@@ -599,7 +605,9 @@ class NucleoRepository(
         threadCountOverride = threadCountOverride,
         pinBigCoresAffinity = pinBigCoresAffinity,
         useExtraBufts = useExtraBufts,
-        useMlock = useMlock
+        useMlock = useMlock,
+        useMmap = useMmap,
+        backendMode = backendMode
     )
 
     private fun estimateTokens(text: String): Int =
