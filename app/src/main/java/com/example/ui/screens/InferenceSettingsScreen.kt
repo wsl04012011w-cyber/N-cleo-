@@ -39,6 +39,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -120,6 +121,9 @@ fun InferenceSettingsScreen(
     }
     var useMlock by remember(preferences.useMlock) {
         mutableStateOf(preferences.useMlock)
+    }
+    var streamingUpdateIntervalMs by remember(preferences.streamingUpdateIntervalMs) {
+        mutableIntStateOf(preferences.streamingUpdateIntervalMs)
     }
 
     Column(
@@ -284,6 +288,66 @@ fun InferenceSettingsScreen(
                         }
                     }
                 )
+
+                // Intervalo configurável para atualização visual do streaming.
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(18.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Atualização do streaming",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (streamingUpdateIntervalMs < 1000) {
+                                    "${streamingUpdateIntervalMs} ms"
+                                } else {
+                                    String.format(Locale.US, "%.1f s", streamingUpdateIntervalMs / 1000f)
+                                },
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.testTag("streaming_interval_value")
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "Define de quanto em quanto tempo o texto aparece na tela. Não altera a velocidade de geração do modelo.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Slider(
+                            value = streamingUpdateIntervalMs.toFloat(),
+                            onValueChange = { raw ->
+                                streamingUpdateIntervalMs = ((raw / 100f).roundToInt() * 100)
+                                    .coerceIn(100, 10_000)
+                            },
+                            onValueChangeFinished = {
+                                viewModel.setStreamingUpdateIntervalMs(streamingUpdateIntervalMs)
+                            },
+                            valueRange = 100f..10_000f,
+                            steps = 98,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("streaming_interval_slider")
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("100 ms", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("10 s", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
 
                 // Card de Prompt de Sistema ativo
                 Surface(
