@@ -105,6 +105,7 @@ class UserPreferencesDataStore(private val context: Context) {
                 prefs.remove(Keys.MODEL_RECOVERY_MODE)
             } else {
                 prefs[Keys.MODEL_RECOVERY_MODE] = true
+                prefs[Keys.USE_MLOCK] = false
             }
         }
     }
@@ -117,6 +118,10 @@ class UserPreferencesDataStore(private val context: Context) {
             }
             prefs.remove(Keys.MODEL_LOAD_IN_PROGRESS)
             recoveryRequired = prefs[Keys.MODEL_RECOVERY_MODE] == true
+            if (recoveryRequired) {
+                // MLock can keep too many pages resident after a failed load.
+                prefs[Keys.USE_MLOCK] = false
+            }
         }
         return recoveryRequired
     }
