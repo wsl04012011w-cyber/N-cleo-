@@ -247,7 +247,14 @@ class NucleoViewModel(
             } else {
                 repository.getActiveModelSlot()?.let { activeSlot ->
                     preloadJob = launch {
-                        repository.preloadModelSlot(activeSlot.id)
+                        val loaded = repository.preloadModelSlot(activeSlot.id)
+                        if (!loaded) {
+                            _modelRecoveryMode.value = true
+                            NucleoLogger.w(
+                                "Inference",
+                                "Falha ao carregar o modelo. Modo de recuperação ativado para permitir ajustes sem novo carregamento automático."
+                            )
+                        }
                     }
                 }
             }
