@@ -203,6 +203,12 @@ jobs:
           OPENCL_NEEDED="$("$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d "$APK_NATIVE" | grep "Shared library: \\[libOpenCL.so\\]")"
           echo "Runtime dependency expected from Android/OEM: $OPENCL_NEEDED"
 
+          echo "=== Verificação do manifesto Android (biblioteca OEM opcional) ==="
+          AAPT="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS_VERSION/aapt"
+          "$AAPT" dump xmltree "$APK_PATH" AndroidManifest.xml > "$RUNNER_TEMP/merged-manifest.txt"
+          grep -A 3 "uses-native-library" "$RUNNER_TEMP/merged-manifest.txt" | grep -q 'libOpenCL.so'
+          echo "Manifesto solicita libOpenCL.so como biblioteca nativa opcional do dispositivo."
+
           echo "=== Top 15 maiores entradas do APK ==="
           unzip -lv "$APK_PATH" | sort -k1 -rn | head -n 15
 
