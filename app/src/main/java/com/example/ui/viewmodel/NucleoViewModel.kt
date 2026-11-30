@@ -124,6 +124,9 @@ class NucleoViewModel(
     private val _pendingEngineReload = MutableStateFlow(false)
     val pendingEngineReload: StateFlow<Boolean> = _pendingEngineReload.asStateFlow()
 
+    private val _modelRecoveryMode = MutableStateFlow(false)
+    val modelRecoveryMode: StateFlow<Boolean> = _modelRecoveryMode.asStateFlow()
+
     val preferences: StateFlow<UserPreferences> = repository.preferencesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserPreferences())
 
@@ -234,9 +237,18 @@ class NucleoViewModel(
                     maxTokens = prefsMax
                 )
             )
-            repository.getActiveModelSlot()?.let { activeSlot ->
-                preloadJob = launch {
-                    repository.preloadModelSlot(activeSlot.id)
+            val interruptedLoad = repository.consumeInterruptedModelLoad()
+            if (interruptedLoad) {
+                _modelRecoveryMode.value = true
+                NucleoLogger.w(
+                    "Inference",
+                    "Uma tentativa anterior de carregar o modelo foi interrompida. Inicialização automática suspensa; ajuste as opções e tente novamente."
+                )
+            } else {
+                repository.getActiveModelSlot()?.let { activeSlot ->
+                    preloadJob = launch {
+                        repository.preloadModelSlot(activeSlot.id)
+                    }
                 }
             }
         }
@@ -850,6 +862,24 @@ class NucleoViewModel(
             _pendingEngineReload.value = false
             preloadJob = launch {
                 repository.preloadModelSlot(active.id)
+            }
+        }
+    }
+
+    fun retryModelAfterRecovery() {
+        if (_isGenerating.value || !_modelRecoveryMode.value) return
+        viewModelScope.launch {
+            val active = repository.getActiveModelSlot() ?: return@launch
+            preloadJob?.cancel()
+            repository.cancelModelPreload()
+            preloadJob = launch {
+                val loaded = repository.preloadModelSlot(active.id)
+                if (loaded) {
+                    _modelRecoveryMode.value = false
+                    NucleoLogger.i("Inference", "Modo de recuperação encerrado após carregar o modelo.")
+                } else {
+                    NucleoLogger.w("Inference", "Modelo não carregou; modo de recuperação continua ativo.")
+                }
             }
         }
     }
