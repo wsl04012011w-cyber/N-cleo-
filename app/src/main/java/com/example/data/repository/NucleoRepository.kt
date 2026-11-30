@@ -137,8 +137,9 @@ class NucleoRepository(
         }
         val prefs = preferencesDataStore.preferencesFlow.first()
         preferencesDataStore.beginModelLoadAttempt()
-        return try {
-            inferenceEngine.preloadModel(
+        var loaded = false
+        try {
+            loaded = inferenceEngine.preloadModel(
                 modelSlot = slot,
                 runtimeConfig = EngineRuntimeConfig(
                     kvCacheTypeK = prefs.kvCacheTypeK,
@@ -154,8 +155,9 @@ class NucleoRepository(
                     backendMode = prefs.backendMode
                 )
             )
+            return loaded
         } finally {
-            preferencesDataStore.finishModelLoadAttempt()
+            preferencesDataStore.finishModelLoadAttempt(success = loaded)
         }
     }
 
