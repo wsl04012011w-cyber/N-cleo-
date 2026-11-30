@@ -59,6 +59,7 @@ class UserPreferencesDataStore(private val context: Context) {
         val DRAFT_TOP_P = floatPreferencesKey("draft_top_p")
         val DRAFT_TOP_K = intPreferencesKey("draft_top_k")
         val DRAFT_REPEAT_PENALTY = floatPreferencesKey("draft_repeat_penalty")
+        val MODEL_LOAD_IN_PROGRESS = booleanPreferencesKey("model_load_in_progress")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.dataStore.data.map { prefs ->
@@ -86,6 +87,27 @@ class UserPreferencesDataStore(private val context: Context) {
             draftTopK = (prefs[Keys.DRAFT_TOP_K] ?: 40).coerceIn(1, 100),
             draftRepeatPenalty = (prefs[Keys.DRAFT_REPEAT_PENALTY] ?: 1.1f).coerceIn(1f, 1.5f)
         )
+    }
+
+    /**
+     * Durable crash marker: if the process dies inside native model loading, this
+     * remains true and the next launch can skip eager preload.
+     */
+    suspend fun beginModelLoadAttempt() {
+        context.dataStore.edit { it[Keys.MODEL_LOAD_IN_PROGRESS] = true }
+    }
+
+    suspend fun finishModelLoadAttempt() {
+        context.dataStore.edit { it.remove(Keys.MODEL_LOAD_IN_PROGRESS) }
+    }
+
+    suspend fun consumeInterruptedModelLoad(): Boolean {
+        var wasInterrupted = false
+        context.dataStore.edit { prefs ->
+            wasInterrupted = prefs[Keys.MODEL_LOAD_IN_PROGRESS] == true
+            prefs.remove(Keys.MODEL_LOAD_IN_PROGRESS)
+        }
+        return wasInterrupted
     }
 
     suspend fun setThemeMode(mode: AppThemeMode) {
