@@ -60,6 +60,7 @@ class UserPreferencesDataStore(private val context: Context) {
         val DRAFT_TOP_K = intPreferencesKey("draft_top_k")
         val DRAFT_REPEAT_PENALTY = floatPreferencesKey("draft_repeat_penalty")
         val MODEL_LOAD_IN_PROGRESS = booleanPreferencesKey("model_load_in_progress")
+        val MODEL_RECOVERY_MODE = booleanPreferencesKey("model_recovery_mode")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.dataStore.data.map { prefs ->
@@ -97,17 +98,27 @@ class UserPreferencesDataStore(private val context: Context) {
         context.dataStore.edit { it[Keys.MODEL_LOAD_IN_PROGRESS] = true }
     }
 
-    suspend fun finishModelLoadAttempt() {
-        context.dataStore.edit { it.remove(Keys.MODEL_LOAD_IN_PROGRESS) }
+    suspend fun finishModelLoadAttempt(success: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs.remove(Keys.MODEL_LOAD_IN_PROGRESS)
+            if (success) {
+                prefs.remove(Keys.MODEL_RECOVERY_MODE)
+            } else {
+                prefs[Keys.MODEL_RECOVERY_MODE] = true
+            }
+        }
     }
 
     suspend fun consumeInterruptedModelLoad(): Boolean {
-        var wasInterrupted = false
+        var recoveryRequired = false
         context.dataStore.edit { prefs ->
-            wasInterrupted = prefs[Keys.MODEL_LOAD_IN_PROGRESS] == true
+            if (prefs[Keys.MODEL_LOAD_IN_PROGRESS] == true) {
+                prefs[Keys.MODEL_RECOVERY_MODE] = true
+            }
             prefs.remove(Keys.MODEL_LOAD_IN_PROGRESS)
+            recoveryRequired = prefs[Keys.MODEL_RECOVERY_MODE] == true
         }
-        return wasInterrupted
+        return recoveryRequired
     }
 
     suspend fun setThemeMode(mode: AppThemeMode) {
