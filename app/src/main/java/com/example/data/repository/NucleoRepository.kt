@@ -136,23 +136,31 @@ class NucleoRepository(
             return false
         }
         val prefs = preferencesDataStore.preferencesFlow.first()
-        return inferenceEngine.preloadModel(
-            modelSlot = slot,
-            runtimeConfig = EngineRuntimeConfig(
-                kvCacheTypeK = prefs.kvCacheTypeK,
-                kvCacheTypeV = prefs.kvCacheTypeV,
-                flashAttentionMode = prefs.flashAttentionMode,
-                useJinjaTemplate = prefs.useJinjaTemplate,
-                contextLength = prefs.contextLength,
-                threadCountOverride = prefs.threadCountOverride,
-                pinBigCoresAffinity = prefs.pinBigCoresAffinity,
-                useExtraBufts = prefs.useExtraBufts,
-                useMlock = prefs.useMlock,
-                useMmap = prefs.useMmap,
-                backendMode = prefs.backendMode
+        preferencesDataStore.beginModelLoadAttempt()
+        return try {
+            inferenceEngine.preloadModel(
+                modelSlot = slot,
+                runtimeConfig = EngineRuntimeConfig(
+                    kvCacheTypeK = prefs.kvCacheTypeK,
+                    kvCacheTypeV = prefs.kvCacheTypeV,
+                    flashAttentionMode = prefs.flashAttentionMode,
+                    useJinjaTemplate = prefs.useJinjaTemplate,
+                    contextLength = prefs.contextLength,
+                    threadCountOverride = prefs.threadCountOverride,
+                    pinBigCoresAffinity = prefs.pinBigCoresAffinity,
+                    useExtraBufts = prefs.useExtraBufts,
+                    useMlock = prefs.useMlock,
+                    useMmap = prefs.useMmap,
+                    backendMode = prefs.backendMode
+                )
             )
-        )
+        } finally {
+            preferencesDataStore.finishModelLoadAttempt()
+        }
     }
+
+    suspend fun consumeInterruptedModelLoad(): Boolean =
+        preferencesDataStore.consumeInterruptedModelLoad()
 
     fun cancelModelPreload() {
         inferenceEngine.cancelPreload()
