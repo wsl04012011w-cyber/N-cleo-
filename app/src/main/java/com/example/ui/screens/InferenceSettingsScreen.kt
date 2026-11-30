@@ -82,6 +82,7 @@ fun InferenceSettingsScreen(
     val activeConversation by viewModel.activeConversation.collectAsStateWithLifecycle()
     val draftConfig by viewModel.draftNewChatConfig.collectAsStateWithLifecycle()
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
+    val modelRecoveryMode by viewModel.modelRecoveryMode.collectAsStateWithLifecycle()
 
     val currentSystemPrompt = activeConversation?.activeSystemPrompt ?: draftConfig.systemPrompt
     val currentParams = activeConversation?.let {
@@ -212,6 +213,37 @@ fun InferenceSettingsScreen(
                     .padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+                if (modelRecoveryMode) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "Modo de recuperação",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Text(
+                                text = "O carregamento anterior foi interrompido. O modelo não será iniciado automaticamente. Ajuste GPU, KV cache, contexto ou MMLock e tente novamente quando estiver pronto.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Button(
+                                onClick = { viewModel.retryModelAfterRecovery() },
+                                modifier = Modifier.fillMaxWidth().testTag("retry_model_recovery_button")
+                            ) {
+                                Text("Tentar carregar com estes ajustes")
+                            }
+                        }
+                    }
+                }
+
                 Text(
                     text = "Estes valores são aplicados na conversa atual ou quando um assistente não possui ajustes próprios.",
                     style = MaterialTheme.typography.bodyMedium,
