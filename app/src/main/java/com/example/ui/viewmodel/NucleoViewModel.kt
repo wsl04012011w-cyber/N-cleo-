@@ -247,12 +247,20 @@ class NucleoViewModel(
             } else {
                 repository.getActiveModelSlot()?.let { activeSlot ->
                     preloadJob = launch {
-                        val loaded = repository.preloadModelSlot(activeSlot.id)
-                        if (!loaded) {
-                            _modelRecoveryMode.value = true
-                            NucleoLogger.w(
-                                "Inference",
-                                "Falha ao carregar o modelo. Modo de recuperação ativado para permitir ajustes sem novo carregamento automático."
+                        val shouldPreload = repository.ensureVisionProjectorDownload(activeSlot.id)
+                        if (shouldPreload) {
+                            val loaded = repository.preloadModelSlot(activeSlot.id)
+                            if (!loaded) {
+                                _modelRecoveryMode.value = true
+                                NucleoLogger.w(
+                                    "Inference",
+                                    "Falha ao carregar o modelo. Modo de recuperação ativado para permitir ajustes sem novo carregamento automático."
+                                )
+                            }
+                        } else {
+                            NucleoLogger.i(
+                                "Vision",
+                                "Pré-carregamento adiado até o download automático do projetor multimodal terminar."
                             )
                         }
                     }
@@ -719,7 +727,14 @@ class NucleoViewModel(
         preloadJob = viewModelScope.launch {
             repository.selectModelSlot(slotId)
             if (preload) {
-                repository.preloadModelSlot(slotId)
+                if (repository.ensureVisionProjectorDownload(slotId)) {
+                    repository.preloadModelSlot(slotId)
+                } else {
+                    NucleoLogger.i(
+                        "Vision",
+                        "Pré-carregamento adiado até o download automático do projetor multimodal terminar."
+                    )
+                }
             }
         }
     }
@@ -868,7 +883,9 @@ class NucleoViewModel(
             repository.cancelModelPreload()
             _pendingEngineReload.value = false
             preloadJob = launch {
-                repository.preloadModelSlot(active.id)
+                if (repository.ensureVisionProjectorDownload(active.id)) {
+                    repository.preloadModelSlot(active.id)
+                }
             }
         }
     }
