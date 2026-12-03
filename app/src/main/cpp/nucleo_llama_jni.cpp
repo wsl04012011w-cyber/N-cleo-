@@ -1563,7 +1563,9 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
             LOGE("Imagem enviada sem projetor multimodal (mmproj) ativo");
             return -10;
         }
-        const char * marker_cstr = mtmd_default_marker();
+        // Use the marker selected by the loaded projector. Some model families
+        // (including LFM3-Omni) do not use mtmd's generic default marker.
+        const char * marker_cstr = mtmd_get_marker(g_mtmd_ctx);
         const std::string marker = (marker_cstr != nullptr && marker_cstr[0] != '\0')
             ? std::string(marker_cstr)
             : std::string("<__media__>");
