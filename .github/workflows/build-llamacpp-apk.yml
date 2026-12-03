@@ -12,10 +12,10 @@ on:
         required: false
         default: "master"
         type: string
-      enable_vulkan:
-        description: "Habilitar backend GPU Vulkan (experimental no Android)"
+      enable_opencl:
+        description: "Habilitar backend GPU OpenCL para Adreno"
         required: false
-        default: false
+        default: true
         type: boolean
       enable_mtmd:
         description: "Compilar projetor multimodal mtmd (visão)"
@@ -32,14 +32,14 @@ on:
           - debug
 
 concurrency:
-  group: android-llamacpp-${{ github.ref }}
+  group: android-llamacpp-opencl-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build-apk:
     name: Compile arm64-v8a APK with llama.cpp
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
 
     env:
       ANDROID_NDK_VERSION: "28.2.13676358"
@@ -92,6 +92,32 @@ jobs:
             "ndk;${ANDROID_NDK_VERSION}" \
             "cmake;${CMAKE_VERSION}"
 
+      - name: Install OpenCL headers and link-time stub into Android NDK
+        shell: bash
+        run: |
+          NDK_PATH="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+          SYSROOT="$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          mkdir -p "$SYSROOT/usr/include" "$SYSROOT/usr/lib/aarch64-linux-android"
+
+          # Copy headers and the link-time libOpenCL stub into the NDK sysroot.
+          # IMPORTANT: this stub is for linking only. Never package it in the APK:
+          # Android must resolve libOpenCL.so to the OEM Adreno runtime on the device.
+          docker run --rm \
+            -v "$SYSROOT:/host-sysroot" \
+            ghcr.io/snapdragon-toolchain/arm64-android:v0.7 \
+            bash -lc '
+              SRC="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+              test -d "$SRC/usr/include/CL"
+              test -f "$SRC/usr/lib/aarch64-linux-android/libOpenCL.so"
+              mkdir -p /host-sysroot/usr/include/CL /host-sysroot/usr/lib/aarch64-linux-android
+              cp -a "$SRC/usr/include/CL/." /host-sysroot/usr/include/CL/
+              cp -f "$SRC/usr/lib/aarch64-linux-android/libOpenCL.so" /host-sysroot/usr/lib/aarch64-linux-android/
+            '
+
+          test -f "$SYSROOT/usr/include/CL/cl.h"
+          test -f "$SYSROOT/usr/lib/aarch64-linux-android/libOpenCL.so"
+          echo "OpenCL headers and link-time stub installed in NDK sysroot only."
+
       - name: Setup Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -117,8 +143,18 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           VARIANT="${{ inputs.build_variant || 'release' }}"
-          VULKAN_FLAG="${{ inputs.enable_vulkan || false }}"
-          MTMD_FLAG="${{ inputs.enable_mtmd != false }}"
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            OPENCL_FLAG="${{ inputs.enable_opencl }}"
+          else
+            OPENCL_FLAG="true"
+          fi
+          # Pull-request and push builds must include libmtmd. The workflow_dispatch
+          # input is the only path allowed to explicitly disable multimodal support.
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            MTMD_FLAG="${{ inputs.enable_mtmd }}"
+          else
+            MTMD_FLAG="true"
+          fi
 
           if [ "$VARIANT" = "release" ]; then
             if [ -n "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" ]; then
@@ -141,15 +177,15 @@ jobs:
 
           gradle "$GRADLE_TASK" \
             -PenableLlamaCpp=true \
-            -PenableVulkan="$VULKAN_FLAG" \
+            -PenableOpenCL="$OPENCL_FLAG" \
             -PenableMtmd="$MTMD_FLAG" \
             -PllamaCppDir="$GITHUB_WORKSPACE/third_party/llama.cpp" \
             --no-daemon --stacktrace
 
       - name: Verify native library inside APK
         run: |
-          echo "=== CMakeCache (CMAKE_BUILD_TYPE / flags / ggml-cpu) ==="
-          find app/.cxx -name "CMakeCache.txt" -exec grep -E "CMAKE_BUILD_TYPE:|CMAKE_C_FLAGS(_DEBUG|_RELEASE)?:|CMAKE_CXX_FLAGS(_DEBUG|_RELEASE)?:|GGML_CPU_ARM_ARCH:|GGML_CPU_KLEIDIAI:|NUCLEO_ENABLE_MTMD:" {} + || true
+          echo "=== CMakeCache (CMAKE_BUILD_TYPE / OpenCL / ggml-cpu) ==="
+          find app/.cxx -name "CMakeCache.txt" -exec grep -E "CMAKE_BUILD_TYPE:|CMAKE_C_FLAGS(_DEBUG|_RELEASE)?:|CMAKE_CXX_FLAGS(_DEBUG|_RELEASE)?:|GGML_CPU_ARM_ARCH:|GGML_CPU_KLEIDIAI:|NUCLEO_ENABLE_MTMD:|NUCLEO_ENABLE_OPENCL:|GGML_OPENCL:" {} + || true
           echo "=== Flags de compilação do ggml-cpu (build.ninja) ==="
           find app/.cxx -name "build.ninja" -exec grep -A 4 "ggml-cpu" {} + | head -n 45 || true
           echo "=== Tamanho .so antes e depois do strip ==="
@@ -158,7 +194,27 @@ jobs:
           APK_PATH=$(find app/build/outputs/apk -name "*.apk" | head -n 1)
           echo "APK gerado: $APK_PATH"
           ls -lh "$APK_PATH"
-          unzip -lv "$APK_PATH" | grep -E "libnucleo_llama\.so|libc\+\+_shared\.so" || true
+          unzip -lv "$APK_PATH" | grep -E "libnucleo_llama\.so|libOpenCL\.so|libc\+\+_shared\.so" || true
+
+          echo "=== Verificação obrigatória das bibliotecas nativas ==="
+          APK_ENTRIES="$(unzip -Z1 "$APK_PATH")"
+          grep -Fx "lib/arm64-v8a/libnucleo_llama.so" <<< "$APK_ENTRIES"
+          if grep -Fxq "lib/arm64-v8a/libOpenCL.so" <<< "$APK_ENTRIES"; then
+            echo "::error::The NDK OpenCL link stub must not be packaged; it shadows the OEM Adreno runtime."
+            exit 1
+          fi
+
+          APK_NATIVE="$RUNNER_TEMP/libnucleo_llama.so"
+          unzip -p "$APK_PATH" lib/arm64-v8a/libnucleo_llama.so > "$APK_NATIVE"
+          OPENCL_NEEDED="$("$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d "$APK_NATIVE" | grep "Shared library: \\[libOpenCL.so\\]")"
+          echo "Runtime dependency expected from Android/OEM: $OPENCL_NEEDED"
+
+          echo "=== Verificação do manifesto Android (biblioteca OEM opcional) ==="
+          AAPT="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS_VERSION/aapt"
+          "$AAPT" dump xmltree "$APK_PATH" AndroidManifest.xml > "$RUNNER_TEMP/merged-manifest.txt"
+          grep -A 3 "uses-native-library" "$RUNNER_TEMP/merged-manifest.txt" | grep -q 'libOpenCL.so'
+          echo "Manifesto solicita libOpenCL.so como biblioteca nativa opcional do dispositivo."
+
           echo "=== Top 15 maiores entradas do APK ==="
           unzip -lv "$APK_PATH" | sort -k1 -rn | head -n 15
 

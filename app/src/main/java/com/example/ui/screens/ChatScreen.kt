@@ -77,6 +77,10 @@ fun ChatScreen(
 ) {
     val activeConversation by viewModel.activeConversation.collectAsStateWithLifecycle()
     val messages by viewModel.activeMessages.collectAsStateWithLifecycle()
+    val streamingAssistantMessage by viewModel.streamingAssistantMessage.collectAsStateWithLifecycle()
+    val activeStreamingMessage = streamingAssistantMessage?.takeIf {
+        it.conversationId == activeConversation?.id
+    }
     val conversations by viewModel.allConversations.collectAsStateWithLifecycle()
     val assistants by viewModel.allAssistants.collectAsStateWithLifecycle()
     val modelSlots by viewModel.allModelSlots.collectAsStateWithLifecycle()
@@ -150,6 +154,7 @@ fun ChatScreen(
 
     LaunchedEffect(
         messages.lastOrNull()?.content?.length,
+        activeStreamingMessage?.content?.length,
         promptProgress?.processedTokens,
         isGenerating
     ) {
@@ -217,7 +222,16 @@ fun ChatScreen(
                             itemsIndexed(
                                 items = messages,
                                 key = { _, msg -> msg.id }
-                            ) { index, message ->
+                            ) { index, storedMessage ->
+                                val message = if (activeStreamingMessage?.messageId == storedMessage.id) {
+                                    storedMessage.copy(
+                                        content = activeStreamingMessage.content,
+                                        tokenCountEstimate = activeStreamingMessage.tokensGenerated,
+                                        durationMs = activeStreamingMessage.elapsedMs
+                                    )
+                                } else {
+                                    storedMessage
+                                }
                                 val isStreamingThis = isGenerating && index == messages.lastIndex
                                 AtomicMessageItem(
                                     message = message,
@@ -360,9 +374,12 @@ fun ChatScreen(
     }
 
     if (showPlusSheet) {
+        // A persisted mmproj path is sufficient to allow image selection.
+        // The native mtmd context is initialized lazily by generateStream as well;
+        // gating the picker on visionReady prevented users from sending images
+        // immediately after importing the projector.
         val hasMmprojConfigured = readyModel != null &&
-            !readyModel.mmprojFilePath.isNullOrBlank() &&
-            visionReady
+            !readyModel.mmprojFilePath.isNullOrBlank()
         val canConfigureVision = readyModel != null && (
             readyModel.supportsVision ||
                 readyModel.mmprojUrl.isNotBlank() ||

@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "llama.h"
+#include "ggml-cpu.h"
 #ifdef NUCLEO_HAS_LLAMA_COMMON
 #include "chat.h"
 #endif
@@ -93,6 +94,7 @@ void nucleo_llama_log_callback(ggml_log_level level, const char * text, void * /
 std::mutex g_engine_mutex;
 llama_model * g_model = nullptr;
 llama_context * g_ctx = nullptr;
+ggml_threadpool_t g_threadpool = nullptr;
 std::string g_loaded_model_path;
 int32_t g_loaded_ctx_size = 0;
 std::string g_loaded_kv_type_k = "F16";
@@ -100,6 +102,8 @@ std::string g_loaded_kv_type_v = "F16";
 std::string g_loaded_fa_mode = "ENABLED";
 bool g_loaded_extra_bufts = true;
 bool g_loaded_mlock = false;
+bool g_loaded_use_mmap = true;
+bool g_loaded_gpu_requested = false;
 int32_t g_loaded_threads = 0;
 bool g_loaded_affinity = true;
 std::vector<llama_token> g_cached_tokens;
@@ -204,6 +208,16 @@ void free_mmproj_locked() {
 }
 #endif
 
+void destroy_threadpool_locked() {
+    if (g_ctx != nullptr && g_threadpool != nullptr) {
+        llama_detach_threadpool(g_ctx);
+    }
+    if (g_threadpool != nullptr) {
+        ggml_threadpool_free(g_threadpool);
+        g_threadpool = nullptr;
+    }
+}
+
 void unload_locked() {
 #ifdef NUCLEO_HAS_MTMD
     free_mmproj_locked();
@@ -212,6 +226,7 @@ void unload_locked() {
     g_cached_chat_templates.reset();
 #endif
     free_cached_sampler_locked();
+    destroy_threadpool_locked();
     if (g_ctx != nullptr) {
         llama_free(g_ctx);
         g_ctx = nullptr;
@@ -227,6 +242,8 @@ void unload_locked() {
     g_loaded_fa_mode = "ENABLED";
     g_loaded_extra_bufts = true;
     g_loaded_mlock = false;
+    g_loaded_use_mmap = true;
+    g_loaded_gpu_requested = false;
     g_loaded_threads = 0;
     g_loaded_affinity = true;
     g_cached_tokens.clear();
@@ -349,6 +366,44 @@ private:
     int pinned_count_ = 0;
 };
 
+void attach_persistent_threadpool_locked(int32_t n_threads, bool pin_affinity) {
+    if (g_ctx == nullptr || g_threadpool != nullptr) {
+        return;
+    }
+
+    auto params = ggml_threadpool_params_default(std::max<int32_t>(1, n_threads));
+    bool strict_big_core_affinity = false;
+
+    if (pin_affinity) {
+        const auto big_ids = detect_big_core_ids();
+        if (!big_ids.empty() && n_threads <= static_cast<int32_t>(big_ids.size())) {
+            std::memset(params.cpumask, 0, sizeof(params.cpumask));
+            for (const int cpu_id : big_ids) {
+                if (cpu_id >= 0 && cpu_id < GGML_MAX_N_THREADS) {
+                    params.cpumask[cpu_id] = true;
+                }
+            }
+            params.strict_cpu = true;
+            strict_big_core_affinity = true;
+        }
+    }
+
+    g_threadpool = ggml_threadpool_new(&params);
+    if (g_threadpool == nullptr) {
+        LOGI("Não foi possível criar threadpool GGML persistente; mantendo fallback automático do llama.cpp");
+        return;
+    }
+
+    llama_attach_threadpool(g_ctx, g_threadpool, g_threadpool);
+    LOGI(
+        "Threadpool GGML persistente conectado: threads=%d, big_core_mask=%d, strict_cpu=%d, poll=%u",
+        params.n_threads,
+        strict_big_core_affinity ? 1 : 0,
+        params.strict_cpu ? 1 : 0,
+        params.poll
+    );
+}
+
 bool verify_gguf_file(const std::string & path, uint64_t & out_size_bytes) {
     out_size_bytes = 0;
     std::ifstream file(path, std::ios::binary | std::ios::ate);
@@ -461,10 +516,11 @@ void configure_model_load_params(
     ModelParams & mparams,
     LoadProgressState & progress_state,
     bool enable_extra_bufts,
-    bool enable_mlock
+    bool enable_mlock,
+    bool enable_mmap
 ) {
     if constexpr (has_use_mmap<ModelParams>::value) {
-        mparams.use_mmap = true;
+        mparams.use_mmap = enable_mmap;
     }
     if constexpr (has_use_mlock<ModelParams>::value) {
         mparams.use_mlock = enable_mlock;
@@ -477,7 +533,8 @@ void configure_model_load_params(
         mparams.progress_callback_user_data = &progress_state;
     }
     LOGI(
-        "configure_model_load_params: mmap=1, mlock=%d, has_extra_bufts=%d, use_extra_bufts=%d, has_progress_cb=%d",
+        "configure_model_load_params: mmap=%d, mlock=%d, has_extra_bufts=%d, use_extra_bufts=%d, has_progress_cb=%d",
+        enable_mmap ? 1 : 0,
         enable_mlock ? 1 : 0,
         has_use_extra_bufts<ModelParams>::value ? 1 : 0,
         enable_extra_bufts ? 1 : 0,
@@ -1104,7 +1161,9 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
     jint n_ctx_requested,
     jstring jkv_type_k,
     jstring jkv_type_v,
-    jstring jfa_mode
+    jstring jfa_mode,
+    jstring jbackend_mode,
+    jboolean juse_mmap
 ) {
     std::lock_guard<std::mutex> lock(g_engine_mutex);
     ensure_backend_init();
@@ -1125,6 +1184,14 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
     const bool pin_affinity = get_env_bool("NUCLEO_AFFINITY", true);
     const bool allow_extra_bufts = get_env_bool("NUCLEO_EXTRA_BUFTS", true);
     const bool use_mlock = get_env_bool("NUCLEO_USE_MLOCK", false);
+    const bool use_mmap = (juse_mmap == JNI_TRUE);
+    const std::string backend_mode = jstring_to_std(env, jbackend_mode);
+    const bool request_gpu_backend = (backend_mode == "GPU" || backend_mode == "gpu");
+    const bool gpu_offload_supported = llama_supports_gpu_offload();
+    const bool use_gpu_backend = request_gpu_backend && gpu_offload_supported;
+    if (request_gpu_backend && !gpu_offload_supported) {
+        LOGE("GPU solicitada, mas nenhum dispositivo OpenCL ficou disponível em tempo de execução. Verifique o driver OpenCL Qualcomm pré-carregado. Continuando em CPU.");
+    }
 
     if (g_model != nullptr && g_ctx != nullptr &&
         g_loaded_model_path == model_path &&
@@ -1135,7 +1202,9 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
         g_loaded_threads == resolved_threads &&
         g_loaded_affinity == pin_affinity &&
         g_loaded_extra_bufts == allow_extra_bufts &&
-        g_loaded_mlock == use_mlock) {
+        g_loaded_mlock == use_mlock &&
+        g_loaded_use_mmap == use_mmap &&
+        g_loaded_gpu_requested == request_gpu_backend) {
 #ifdef NUCLEO_HAS_MTMD
         if (g_loaded_mmproj_path != mmproj_path) {
             if (!mmproj_path.empty()) {
@@ -1156,7 +1225,9 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
         g_model != nullptr &&
         g_loaded_model_path == model_path &&
         g_loaded_extra_bufts == allow_extra_bufts &&
-        g_loaded_mlock == use_mlock
+        g_loaded_mlock == use_mlock &&
+        g_loaded_use_mmap == use_mmap &&
+        g_loaded_gpu_requested == request_gpu_backend
     );
     const auto load_t0 = std::chrono::steady_clock::now();
     bool active_extra_bufts = g_loaded_extra_bufts;
@@ -1169,6 +1240,7 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
              kv_k_label.c_str(), kv_v_label.c_str(),
              g_loaded_fa_mode.c_str(), fa_label.c_str(),
              resolved_threads);
+        destroy_threadpool_locked();
         if (g_ctx != nullptr) {
             llama_free(g_ctx);
             g_ctx = nullptr;
@@ -1205,16 +1277,26 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
 
         LoadProgressState progress_state{};
         llama_model_params mparams = llama_model_default_params();
-        configure_model_load_params(mparams, progress_state, use_extra_bufts, use_mlock);
-        mparams.n_gpu_layers = llama_supports_gpu_offload() ? 99 : 0;
+        configure_model_load_params(mparams, progress_state, use_extra_bufts, use_mlock, use_mmap);
+        mparams.n_gpu_layers = use_gpu_backend ? 99 : 0;
 
         g_model = llama_model_load_from_file(model_path.c_str(), mparams);
         if (g_model == nullptr && use_extra_bufts && !g_cancel_requested.load()) {
             LOGI("Carga com extra_bufts falhou; tentando novamente em modo low-RAM (use_extra_bufts=0)...");
             progress_state.last_pct = -1;
-            configure_model_load_params(mparams, progress_state, false, use_mlock);
+            configure_model_load_params(mparams, progress_state, false, use_mlock, use_mmap);
+            mparams.n_gpu_layers = use_gpu_backend ? 99 : 0;
             g_model = llama_model_load_from_file(model_path.c_str(), mparams);
             use_extra_bufts = false;
+        }
+        bool active_gpu_backend = use_gpu_backend;
+        if (g_model == nullptr && use_gpu_backend && !g_cancel_requested.load()) {
+            LOGE("Falha ao carregar com GPU; tentando novamente em CPU.");
+            progress_state.last_pct = -1;
+            configure_model_load_params(mparams, progress_state, use_extra_bufts, use_mlock, use_mmap);
+            mparams.n_gpu_layers = 0;
+            g_model = llama_model_load_from_file(model_path.c_str(), mparams);
+            active_gpu_backend = false;
         }
         if (g_model == nullptr) {
             if (g_cancel_requested.load()) {
@@ -1225,6 +1307,8 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
             return JNI_FALSE;
         }
         active_extra_bufts = use_extra_bufts;
+        LOGI("Backend solicitado=%s, offload_GPU=%d, mmap=%d", request_gpu_backend ? "GPU" : "CPU",
+             active_gpu_backend ? 1 : 0, use_mmap ? 1 : 0);
 
         const auto load_t1 = std::chrono::steady_clock::now();
         const auto load_ms = std::chrono::duration_cast<std::chrono::milliseconds>(load_t1 - load_t0).count();
@@ -1276,6 +1360,8 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
         return JNI_FALSE;
     }
 
+    attach_persistent_threadpool_locked(resolved_threads, pin_affinity);
+
     const auto ctx_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - ctx_t0
     ).count();
@@ -1287,6 +1373,8 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
     g_loaded_fa_mode = fa_label;
     g_loaded_extra_bufts = active_extra_bufts;
     g_loaded_mlock = use_mlock;
+    g_loaded_use_mmap = use_mmap;
+    g_loaded_gpu_requested = request_gpu_backend;
     g_loaded_threads = resolved_threads;
     g_loaded_affinity = pin_affinity;
     g_cached_tokens.clear();
@@ -1299,7 +1387,7 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
     }
 #endif
 
-    LOGI("Contexto criado em %lld ms (n_ctx=%d, n_batch=%u, n_ubatch=%u, kv_k=%s, kv_v=%s, fa=%s, threads=%d/%d, affinity=%d[%d], big_cores=%d, hw_cores=%u)",
+    LOGI("Contexto criado em %lld ms (n_ctx=%d, n_batch=%u, n_ubatch=%u, kv_k=%s, kv_v=%s, fa=%s, threads=%d/%d, persistent_pool=%d, affinity=%d[%d], big_cores=%d, hw_cores=%u)",
          static_cast<long long>(ctx_ms),
          effective_ctx,
          cparams.n_batch,
@@ -1309,6 +1397,7 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
          fa_label.c_str(),
          cparams.n_threads,
          cparams.n_threads_batch,
+         g_threadpool != nullptr ? 1 : 0,
          affinity_guard.is_active() ? 1 : 0,
          affinity_guard.pinned_count(),
          detect_big_core_count(),
@@ -1474,7 +1563,9 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
             LOGE("Imagem enviada sem projetor multimodal (mmproj) ativo");
             return -10;
         }
-        const char * marker_cstr = mtmd_default_marker();
+        // Use the marker selected by the loaded projector. Some model families
+        // (including LFM3-Omni) do not use mtmd's generic default marker.
+        const char * marker_cstr = mtmd_get_marker(g_mtmd_ctx);
         const std::string marker = (marker_cstr != nullptr && marker_cstr[0] != '\0')
             ? std::string(marker_cstr)
             : std::string("<__media__>");

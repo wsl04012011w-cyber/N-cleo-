@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
@@ -39,9 +40,11 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -68,6 +71,7 @@ import com.example.ui.components.NucleoIcons
 import com.example.ui.viewmodel.NucleoViewModel
 import java.util.Locale
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
 
 @Composable
 fun InferenceSettingsScreen(
@@ -78,6 +82,7 @@ fun InferenceSettingsScreen(
     val activeConversation by viewModel.activeConversation.collectAsStateWithLifecycle()
     val draftConfig by viewModel.draftNewChatConfig.collectAsStateWithLifecycle()
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
+    val modelRecoveryMode by viewModel.modelRecoveryMode.collectAsStateWithLifecycle()
 
     val currentSystemPrompt = activeConversation?.activeSystemPrompt ?: draftConfig.systemPrompt
     val currentParams = activeConversation?.let {
@@ -121,16 +126,59 @@ fun InferenceSettingsScreen(
     var useMlock by remember(preferences.useMlock) {
         mutableStateOf(preferences.useMlock)
     }
+    var useMmap by remember(preferences.useMmap) {
+        mutableStateOf(preferences.useMmap)
+    }
+    var backendMode by remember(preferences.backendMode) {
+        mutableStateOf(preferences.backendMode)
+    }
+    var streamingUpdateIntervalMs by remember(preferences.streamingUpdateIntervalMs) {
+        mutableIntStateOf(preferences.streamingUpdateIntervalMs)
+    }
+
+    LaunchedEffect(
+        promptText, temperature, repeatPenalty, topP, topK, maxTokens,
+        kvTypeK, kvTypeV, flashAttentionMode, useJinjaTemplate, contextLength,
+        threadCountOverride, pinBigCoresAffinity, useExtraBufts, useMlock,
+        useMmap, backendMode
+    ) {
+        delay(450)
+        viewModel.setDefaultMaxTokens(maxTokens)
+        viewModel.setEngineRuntimeSettings(
+            kvCacheTypeK = kvTypeK,
+            kvCacheTypeV = kvTypeV,
+            flashAttentionMode = flashAttentionMode,
+            useJinjaTemplate = useJinjaTemplate,
+            contextLength = contextLength,
+            threadCountOverride = threadCountOverride,
+            pinBigCoresAffinity = pinBigCoresAffinity,
+            useExtraBufts = useExtraBufts,
+            useMlock = useMlock,
+            useMmap = useMmap,
+            backendMode = backendMode
+        )
+        viewModel.applyPromptAndParameters(
+            systemPrompt = promptText,
+            params = GenerationParameters(
+                temperature = temperature,
+                topP = topP,
+                topK = topK,
+                repeatPenalty = repeatPenalty,
+                maxTokens = maxTokens
+            )
+        )
+    }
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding()
-            .navigationBarsPadding(),
+            .navigationBarsPadding()
+            .imePadding(),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Column(modifier = Modifier.widthIn(max = 720.dp)) {
+        Column(modifier = Modifier.fillMaxWidth().weight(1f).widthIn(max = 720.dp)) {
             // Top bar idêntica à captura Inference settings
             Box(
                 modifier = Modifier
@@ -165,6 +213,37 @@ fun InferenceSettingsScreen(
                     .padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+                if (modelRecoveryMode) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "Modo de recuperação",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Text(
+                                text = "O carregamento anterior foi interrompido. O modelo não será iniciado automaticamente. Ajuste GPU, KV cache, contexto ou MMLock e tente novamente quando estiver pronto.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Button(
+                                onClick = { viewModel.retryModelAfterRecovery() },
+                                modifier = Modifier.fillMaxWidth().testTag("retry_model_recovery_button")
+                            ) {
+                                Text("Tentar carregar com estes ajustes")
+                            }
+                        }
+                    }
+                }
+
                 Text(
                     text = "Estes valores são aplicados na conversa atual ou quando um assistente não possui ajustes próprios.",
                     style = MaterialTheme.typography.bodyMedium,
@@ -272,6 +351,13 @@ fun InferenceSettingsScreen(
                     onToggleMlock = { useMlock = it }
                 )
 
+                BackendAndMmapCard(
+                    backendMode = backendMode,
+                    useMmap = useMmap,
+                    onBackendChange = { backendMode = it },
+                    onMmapChange = { useMmap = it }
+                )
+
                 // Card compacto: KV Cache (Type K e Type V em Dropdowns)
                 KvCacheCompactCard(
                     kvTypeK = kvTypeK,
@@ -284,6 +370,66 @@ fun InferenceSettingsScreen(
                         }
                     }
                 )
+
+                // Intervalo configurável para atualização visual do streaming.
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(18.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Atualização do streaming",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (streamingUpdateIntervalMs < 1000) {
+                                    "${streamingUpdateIntervalMs} ms"
+                                } else {
+                                    String.format(Locale.US, "%.1f s", streamingUpdateIntervalMs / 1000f)
+                                },
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.testTag("streaming_interval_value")
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "Define de quanto em quanto tempo o texto aparece na tela. Não altera a velocidade de geração do modelo.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Slider(
+                            value = streamingUpdateIntervalMs.toFloat(),
+                            onValueChange = { raw ->
+                                streamingUpdateIntervalMs = ((raw / 100f).roundToInt() * 100)
+                                    .coerceIn(100, 10_000)
+                            },
+                            onValueChangeFinished = {
+                                viewModel.setStreamingUpdateIntervalMs(streamingUpdateIntervalMs)
+                            },
+                            valueRange = 100f..10_000f,
+                            steps = 98,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("streaming_interval_slider")
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("100 ms", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("10 s", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
 
                 // Card de Prompt de Sistema ativo
                 Surface(
@@ -331,6 +477,8 @@ fun InferenceSettingsScreen(
                             pinBigCoresAffinity = true
                             useExtraBufts = true
                             useMlock = false
+                            useMmap = true
+                            backendMode = "CPU"
                             viewModel.restoreAssistantDefaults { restoredPrompt, restoredParams ->
                                 promptText = restoredPrompt
                                 temperature = restoredParams.temperature
@@ -361,7 +509,9 @@ fun InferenceSettingsScreen(
                                 threadCountOverride = threadCountOverride,
                                 pinBigCoresAffinity = pinBigCoresAffinity,
                                 useExtraBufts = useExtraBufts,
-                                useMlock = useMlock
+                                useMlock = useMlock,
+                                useMmap = useMmap,
+                                backendMode = backendMode
                             )
                             viewModel.applyPromptAndParameters(
                                 systemPrompt = promptText,
@@ -388,6 +538,92 @@ fun InferenceSettingsScreen(
                         Text("Aplicar")
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BackendAndMmapCard(
+    backendMode: String,
+    useMmap: Boolean,
+    onBackendChange: (String) -> Unit,
+    onMmapChange: (Boolean) -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "Backend de inferência",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                listOf("CPU", "GPU").forEach { mode ->
+                    val selected = backendMode == mode
+                    Surface(
+                        onClick = { onBackendChange(mode) },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (selected) MaterialTheme.colorScheme.primaryContainer
+                            else MaterialTheme.colorScheme.surfaceContainerHigh,
+                        border = BorderStroke(
+                            1.dp,
+                            if (selected) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.outlineVariant
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 46.dp)
+                            .testTag("backend_option_${mode.lowercase(Locale.US)}")
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = if (mode == "GPU") "GPU · OpenCL" else mode,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer
+                                    else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+            }
+            Text(
+                text = "GPU usa Vulkan quando o APK e o driver do aparelho oferecem suporte. Se a carga pela GPU falhar, o motor tenta CPU.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text(
+                        text = "MMAP",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Mapeia o arquivo do modelo na memória para reduzir cópias durante a carga.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = useMmap,
+                    onCheckedChange = onMmapChange,
+                    modifier = Modifier.testTag("use_mmap_switch")
+                )
             }
         }
     }

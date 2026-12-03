@@ -23,7 +23,10 @@ import com.example.ui.theme.AppThemeMode
 import com.example.util.NucleoLogger
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -32,6 +35,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
@@ -50,6 +54,14 @@ data class DraftNewChatConfig(
     val assistantName: String = "Assistente Geral",
     val systemPrompt: String = "",
     val parameters: GenerationParameters = GenerationParameters()
+)
+
+data class StreamingAssistantMessage(
+    val conversationId: String,
+    val messageId: String,
+    val content: String,
+    val tokensGenerated: Int,
+    val elapsedMs: Long
 )
 
 class NucleoViewModel(
@@ -97,8 +109,11 @@ class NucleoViewModel(
     val downloadStates: StateFlow<Map<String, ModelDownloadState>> = repository.downloadStates
     val mmprojDownloadStates: StateFlow<Map<String, ModelDownloadState>> = repository.mmprojDownloadStates
 
-    private val _selectedThinkingMode = MutableStateFlow("off")
+    private val _selectedThinkingMode = MutableStateFlow("auto")
     val selectedThinkingMode: StateFlow<String> = _selectedThinkingMode.asStateFlow()
+
+    private val _streamingAssistantMessage = MutableStateFlow<StreamingAssistantMessage?>(null)
+    val streamingAssistantMessage: StateFlow<StreamingAssistantMessage?> = _streamingAssistantMessage.asStateFlow()
 
     private val _promptProgress = MutableStateFlow<PromptProcessingProgress?>(null)
     val promptProgress: StateFlow<PromptProcessingProgress?> = _promptProgress.asStateFlow()
@@ -108,6 +123,9 @@ class NucleoViewModel(
 
     private val _pendingEngineReload = MutableStateFlow(false)
     val pendingEngineReload: StateFlow<Boolean> = _pendingEngineReload.asStateFlow()
+
+    private val _modelRecoveryMode = MutableStateFlow(false)
+    val modelRecoveryMode: StateFlow<Boolean> = _modelRecoveryMode.asStateFlow()
 
     val preferences: StateFlow<UserPreferences> = repository.preferencesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserPreferences())
@@ -193,8 +211,11 @@ class NucleoViewModel(
         viewModelScope.launch {
             thinkingCapability.collect { cap ->
                 if (!cap.isSupported) {
-                    _selectedThinkingMode.value = "off"
-                } else if (_selectedThinkingMode.value !in cap.supportedModes) {
+                    _selectedThinkingMode.value = "auto"
+                } else if (
+                    _selectedThinkingMode.value == "auto" ||
+                    _selectedThinkingMode.value !in cap.supportedModes
+                ) {
                     _selectedThinkingMode.value = cap.defaultMode
                 }
             }
@@ -202,22 +223,47 @@ class NucleoViewModel(
         viewModelScope.launch {
             repository.ensureSeeded()
             val defaultAssistant = repository.getDefaultAssistant()
-            val prefsMax = preferences.value.defaultMaxTokens
+            val savedPrefs = repository.preferencesFlow.first()
+            val prefsMax = savedPrefs.defaultMaxTokens
             _draftNewChatConfig.value = DraftNewChatConfig(
                 assistantId = defaultAssistant.id,
                 assistantName = defaultAssistant.name,
-                systemPrompt = defaultAssistant.systemPrompt,
+                systemPrompt = savedPrefs.draftSystemPrompt.ifBlank { defaultAssistant.systemPrompt },
                 parameters = GenerationParameters(
-                    temperature = defaultAssistant.defaultTemperature,
-                    topP = defaultAssistant.defaultTopP,
-                    topK = defaultAssistant.defaultTopK,
-                    repeatPenalty = defaultAssistant.defaultRepeatPenalty,
+                    temperature = savedPrefs.draftTemperature,
+                    topP = savedPrefs.draftTopP,
+                    topK = savedPrefs.draftTopK,
+                    repeatPenalty = savedPrefs.draftRepeatPenalty,
                     maxTokens = prefsMax
                 )
             )
-            repository.getActiveModelSlot()?.let { activeSlot ->
-                preloadJob = launch {
-                    repository.preloadModelSlot(activeSlot.id)
+            val interruptedLoad = repository.consumeInterruptedModelLoad()
+            if (interruptedLoad) {
+                _modelRecoveryMode.value = true
+                NucleoLogger.w(
+                    "Inference",
+                    "Uma tentativa anterior de carregar o modelo foi interrompida. Inicialização automática suspensa; ajuste as opções e tente novamente."
+                )
+            } else {
+                repository.getActiveModelSlot()?.let { activeSlot ->
+                    preloadJob = launch {
+                        val shouldPreload = repository.ensureVisionProjectorDownload(activeSlot.id)
+                        if (shouldPreload) {
+                            val loaded = repository.preloadModelSlot(activeSlot.id)
+                            if (!loaded) {
+                                _modelRecoveryMode.value = true
+                                NucleoLogger.w(
+                                    "Inference",
+                                    "Falha ao carregar o modelo. Modo de recuperação ativado para permitir ajustes sem novo carregamento automático."
+                                )
+                            }
+                        } else {
+                            NucleoLogger.i(
+                                "Vision",
+                                "Pré-carregamento adiado até o download automático do projetor multimodal terminar."
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -281,16 +327,17 @@ class NucleoViewModel(
         _selectedConversationId.value = null
         viewModelScope.launch {
             val assistant = withAssistant ?: repository.getDefaultAssistant()
+            val savedPrefs = repository.preferencesFlow.first()
             _draftNewChatConfig.value = DraftNewChatConfig(
                 assistantId = assistant.id,
                 assistantName = assistant.name,
-                systemPrompt = assistant.systemPrompt,
+                systemPrompt = savedPrefs.draftSystemPrompt.ifBlank { assistant.systemPrompt },
                 parameters = GenerationParameters(
-                    temperature = assistant.defaultTemperature,
-                    topP = assistant.defaultTopP,
-                    topK = assistant.defaultTopK,
-                    repeatPenalty = assistant.defaultRepeatPenalty,
-                    maxTokens = preferences.value.defaultMaxTokens
+                    temperature = savedPrefs.draftTemperature,
+                    topP = savedPrefs.draftTopP,
+                    topK = savedPrefs.draftTopK,
+                    repeatPenalty = savedPrefs.draftRepeatPenalty,
+                    maxTokens = savedPrefs.defaultMaxTokens
                 )
             )
         }
@@ -337,6 +384,9 @@ class NucleoViewModel(
         params: GenerationParameters
     ) {
         val currentConv = activeConversation.value
+        viewModelScope.launch {
+            repository.setDraftGenerationSettings(systemPrompt.trim(), params)
+        }
         if (currentConv == null) {
             _draftNewChatConfig.update {
                 it.copy(
@@ -383,9 +433,15 @@ class NucleoViewModel(
 
         activeGenerationJob?.cancel()
         activeGenerationJob = viewModelScope.launch {
-            val modelSlot = activeModelSlot.value?.takeIf {
-                it.isInstalled && !it.localFilePath.isNullOrBlank()
-            } ?: repository.getActiveModelSlot()
+            // Read the active slot directly from Room at send time. The StateFlow
+            // snapshot can briefly lag behind an mmproj import/update; using that
+            // stale entity drops mmprojFilePath and makes the engine report that
+            // no projector is configured.
+            val modelSlot = repository.getActiveModelSlot()
+                ?.takeIf { it.isInstalled && !it.localFilePath.isNullOrBlank() }
+                ?: activeModelSlot.value?.takeIf {
+                    it.isInstalled && !it.localFilePath.isNullOrBlank()
+                }
 
             if (modelSlot == null) {
                 NucleoLogger.i("Chat", "Envio bloqueado: nenhum modelo GGUF instalado/selecionado")
@@ -441,6 +497,13 @@ class NucleoViewModel(
                     modelLabel = modelSlot.displayName
                 )
                 assistantMessageId = pending.id
+                _streamingAssistantMessage.value = StreamingAssistantMessage(
+                    conversationId = conversation.id,
+                    messageId = pending.id,
+                    content = "",
+                    tokensGenerated = 0,
+                    elapsedMs = 0L
+                )
 
                 val cap = thinkingCapability.value
                 val effectiveThinkingMode = if (cap.isSupported && _selectedThinkingMode.value in cap.supportedModes) {
@@ -448,12 +511,13 @@ class NucleoViewModel(
                 } else if (cap.isSupported) {
                     cap.defaultMode
                 } else {
-                    "off"
+                    "auto"
                 }
 
-                var lastDbFlushMs = 0L
-                var lastFlushedLen = 0
-                var lastFlushedTokens = 0
+                // O intervalo da interface é configurável; o checkpoint no Room permanece a cada 5 s.
+                // A resposta final sempre é persistida imediatamente no bloco finally.
+                var lastUiFlushMs = System.currentTimeMillis()
+                var lastDbFlushMs = lastUiFlushMs
                 repository.streamInference(
                     conversation = conversation,
                     userPrompt = effectivePrompt,
@@ -487,14 +551,24 @@ class NucleoViewModel(
                     lastElapsed = chunk.elapsedMs
 
                     val now = System.currentTimeMillis()
-                    val shouldFlush = chunk.isFinished ||
-                        (lastFlushedLen == 0 && accumulated.isNotEmpty()) ||
-                        (now - lastDbFlushMs >= 90L && (accumulated.length != lastFlushedLen || lastTokens != lastFlushedTokens))
+                    val uiIntervalMs = preferences.value.streamingUpdateIntervalMs.coerceIn(100, 10_000)
+                    val shouldUpdateUi = chunk.isFinished ||
+                        (accumulated.isNotEmpty() && now - lastUiFlushMs >= uiIntervalMs)
+                    if (shouldUpdateUi) {
+                        lastUiFlushMs = now
+                        _streamingAssistantMessage.value = StreamingAssistantMessage(
+                            conversationId = conversation.id,
+                            messageId = pending.id,
+                            content = accumulated.toString(),
+                            tokensGenerated = lastTokens,
+                            elapsedMs = lastElapsed
+                        )
+                    }
 
-                    if (shouldFlush) {
+                    val shouldPersist = chunk.isFinished ||
+                        (accumulated.isNotEmpty() && now - lastDbFlushMs >= 5_000L)
+                    if (shouldPersist && accumulated.isNotEmpty()) {
                         lastDbFlushMs = now
-                        lastFlushedLen = accumulated.length
-                        lastFlushedTokens = lastTokens
                         repository.updateStreamingAssistantMessage(
                             messageId = pending.id,
                             content = accumulated.toString(),
@@ -527,12 +601,34 @@ class NucleoViewModel(
                 }
                 val id = assistantMessageId
                 if (id != null && accumulated.isNotEmpty()) {
-                    repository.updateStreamingAssistantMessage(
-                        messageId = id,
-                        content = accumulated.toString(),
-                        tokenCount = lastTokens,
-                        durationMs = lastElapsed
-                    )
+                    val finalContent = accumulated.toString()
+                    val streamSnapshot = _streamingAssistantMessage.value
+                        ?.takeIf { it.messageId == id }
+                    if (streamSnapshot != null) {
+                        _streamingAssistantMessage.value = streamSnapshot.copy(
+                            content = finalContent,
+                            tokensGenerated = lastTokens,
+                            elapsedMs = lastElapsed
+                        )
+                    }
+                    withContext(NonCancellable) {
+                        repository.updateStreamingAssistantMessage(
+                            messageId = id,
+                            content = finalContent,
+                            tokenCount = lastTokens,
+                            durationMs = lastElapsed
+                        )
+                        if (streamSnapshot != null) {
+                            withTimeoutOrNull(1_000L) {
+                                repository.observeMessages(streamSnapshot.conversationId).first { rows ->
+                                    rows.any { it.id == id && it.content == finalContent }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (_streamingAssistantMessage.value?.messageId == id) {
+                    _streamingAssistantMessage.value = null
                 }
                 _isGenerating.value = false
             }
@@ -637,7 +733,14 @@ class NucleoViewModel(
         preloadJob = viewModelScope.launch {
             repository.selectModelSlot(slotId)
             if (preload) {
-                repository.preloadModelSlot(slotId)
+                if (repository.ensureVisionProjectorDownload(slotId)) {
+                    repository.preloadModelSlot(slotId)
+                } else {
+                    NucleoLogger.i(
+                        "Vision",
+                        "Pré-carregamento adiado até o download automático do projetor multimodal terminar."
+                    )
+                }
             }
         }
     }
@@ -725,6 +828,10 @@ class NucleoViewModel(
         viewModelScope.launch { repository.setDefaultMaxTokens(maxTokens) }
     }
 
+    fun setStreamingUpdateIntervalMs(intervalMs: Int) {
+        viewModelScope.launch { repository.setStreamingUpdateIntervalMs(intervalMs) }
+    }
+
     fun setEngineRuntimeSettings(
         kvCacheTypeK: String,
         kvCacheTypeV: String,
@@ -734,7 +841,9 @@ class NucleoViewModel(
         threadCountOverride: Int = preferences.value.threadCountOverride,
         pinBigCoresAffinity: Boolean = preferences.value.pinBigCoresAffinity,
         useExtraBufts: Boolean = preferences.value.useExtraBufts,
-        useMlock: Boolean = preferences.value.useMlock
+        useMlock: Boolean = preferences.value.useMlock,
+        useMmap: Boolean = preferences.value.useMmap,
+        backendMode: String = preferences.value.backendMode
     ) {
         val prev = preferences.value
         val engineEdited = prev.kvCacheTypeK != kvCacheTypeK ||
@@ -745,7 +854,9 @@ class NucleoViewModel(
             prev.threadCountOverride != threadCountOverride ||
             prev.pinBigCoresAffinity != pinBigCoresAffinity ||
             prev.useExtraBufts != useExtraBufts ||
-            prev.useMlock != useMlock
+            prev.useMlock != useMlock ||
+            prev.useMmap != useMmap ||
+            prev.backendMode != backendMode
         viewModelScope.launch {
             repository.setEngineRuntimeSettings(
                 kvCacheTypeK = kvCacheTypeK,
@@ -756,7 +867,9 @@ class NucleoViewModel(
                 threadCountOverride = threadCountOverride,
                 pinBigCoresAffinity = pinBigCoresAffinity,
                 useExtraBufts = useExtraBufts,
-                useMlock = useMlock
+                useMlock = useMlock,
+                useMmap = useMmap,
+                backendMode = backendMode
             )
             if (engineEdited && repository.hasLoadedModel()) {
                 _pendingEngineReload.value = true
@@ -776,7 +889,27 @@ class NucleoViewModel(
             repository.cancelModelPreload()
             _pendingEngineReload.value = false
             preloadJob = launch {
-                repository.preloadModelSlot(active.id)
+                if (repository.ensureVisionProjectorDownload(active.id)) {
+                    repository.preloadModelSlot(active.id)
+                }
+            }
+        }
+    }
+
+    fun retryModelAfterRecovery() {
+        if (_isGenerating.value || !_modelRecoveryMode.value) return
+        viewModelScope.launch {
+            val active = repository.getActiveModelSlot() ?: return@launch
+            preloadJob?.cancel()
+            repository.cancelModelPreload()
+            preloadJob = launch {
+                val loaded = repository.preloadModelSlot(active.id)
+                if (loaded) {
+                    _modelRecoveryMode.value = false
+                    NucleoLogger.i("Inference", "Modo de recuperação encerrado após carregar o modelo.")
+                } else {
+                    NucleoLogger.w("Inference", "Modelo não carregou; modo de recuperação continua ativo.")
+                }
             }
         }
     }

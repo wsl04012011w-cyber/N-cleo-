@@ -17,6 +17,13 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.MyApplication">
+
+        <!-- Android 12+ hides vendor native libraries unless explicitly requested.
+             Qualcomm's OpenCL runtime is supplied by the device firmware, not the APK. -->
+        <uses-native-library
+            android:name="libOpenCL.so"
+            android:required="false" />
+
         <service
             android:name=".engine.GenerationForegroundService"
             android:exported="false"

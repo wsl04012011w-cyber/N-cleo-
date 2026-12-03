@@ -122,6 +122,7 @@ class NucleoRepository(
     }
 
     suspend fun selectModelSlot(slotId: String) {
+        inferenceEngine.clearThinkingCapability()
         NucleoLogger.i("Models", "Selecionando modelo ativo: $slotId")
         modelSlotDao.clearActive()
         modelSlotDao.markActive(slotId)
@@ -135,21 +136,33 @@ class NucleoRepository(
             return false
         }
         val prefs = preferencesDataStore.preferencesFlow.first()
-        return inferenceEngine.preloadModel(
-            modelSlot = slot,
-            runtimeConfig = EngineRuntimeConfig(
-                kvCacheTypeK = prefs.kvCacheTypeK,
-                kvCacheTypeV = prefs.kvCacheTypeV,
-                flashAttentionMode = prefs.flashAttentionMode,
-                useJinjaTemplate = prefs.useJinjaTemplate,
-                contextLength = prefs.contextLength,
-                threadCountOverride = prefs.threadCountOverride,
-                pinBigCoresAffinity = prefs.pinBigCoresAffinity,
-                useExtraBufts = prefs.useExtraBufts,
-                useMlock = prefs.useMlock
+        preferencesDataStore.beginModelLoadAttempt()
+        var loaded = false
+        try {
+            loaded = inferenceEngine.preloadModel(
+                modelSlot = slot,
+                runtimeConfig = EngineRuntimeConfig(
+                    kvCacheTypeK = prefs.kvCacheTypeK,
+                    kvCacheTypeV = prefs.kvCacheTypeV,
+                    flashAttentionMode = prefs.flashAttentionMode,
+                    useJinjaTemplate = prefs.useJinjaTemplate,
+                    contextLength = prefs.contextLength,
+                    threadCountOverride = prefs.threadCountOverride,
+                    pinBigCoresAffinity = prefs.pinBigCoresAffinity,
+                    useExtraBufts = prefs.useExtraBufts,
+                    useMlock = prefs.useMlock,
+                    useMmap = prefs.useMmap,
+                    backendMode = prefs.backendMode
+                )
             )
-        )
+            return loaded
+        } finally {
+            preferencesDataStore.finishModelLoadAttempt(success = loaded)
+        }
     }
+
+    suspend fun consumeInterruptedModelLoad(): Boolean =
+        preferencesDataStore.consumeInterruptedModelLoad()
 
     fun cancelModelPreload() {
         inferenceEngine.cancelPreload()
@@ -161,6 +174,7 @@ class NucleoRepository(
             modelId = slot.id,
             url = slot.downloadUrl
         ) { localPath, totalBytes ->
+            inferenceEngine.clearThinkingCapability()
             modelSlotDao.updateInstallState(
                 id = slot.id,
                 installed = true,
@@ -169,10 +183,36 @@ class NucleoRepository(
             )
             modelSlotDao.clearActive()
             modelSlotDao.markActive(slot.id)
-            if (slot.mmprojUrl.isNotBlank() && slot.mmprojFilePath.isNullOrBlank()) {
-                downloadMmproj(slot.id, slot.mmprojUrl)
-            }
+            ensureVisionProjectorDownload(slot.id)
         }
+    }
+
+    /**
+     * Starts automatic projector discovery/download for supported VL models.
+     * Returns false while a download is being started, so callers can defer
+     * model preload until the matching projector has finished loading.
+     */
+    suspend fun ensureVisionProjectorDownload(slotId: String): Boolean {
+        val slot = modelSlotDao.getById(slotId) ?: return true
+        if (!slot.supportsVision || !slot.mmprojFilePath.isNullOrBlank()) return true
+
+        val url = slot.mmprojUrl.takeIf { it.isNotBlank() }
+            ?: modelDownloadManager.discoverMmprojUrl(slot.repoSlug)
+
+        if (url.isNullOrBlank()) {
+            NucleoLogger.w(
+                "Vision",
+                "Nenhum mmproj GGUF encontrado automaticamente para ${slot.displayName} em ${slot.repoSlug}; importação manual disponível."
+            )
+            return true
+        }
+
+        NucleoLogger.i(
+            "Vision",
+            "Projetor multimodal encontrado automaticamente para ${slot.displayName}: $url"
+        )
+        downloadMmproj(slot.id, url)
+        return false
     }
 
     suspend fun downloadMmproj(slotId: String, customUrl: String? = null) {
@@ -285,6 +325,7 @@ class NucleoRepository(
             modelId = id,
             sourceUri = sourceUri,
             onCompleted = { localPath, totalBytes ->
+                inferenceEngine.clearThinkingCapability()
                 modelSlotDao.updateInstallState(
                     id = id,
                     installed = true,
@@ -405,6 +446,19 @@ class NucleoRepository(
         val gb = mb / 1024.0
         return if (gb >= 1.0) String.format(Locale.US, "%.2f GB", gb)
         else String.format(Locale.US, "%.0f MB", mb)
+    }
+
+    suspend fun setDraftGenerationSettings(
+        systemPrompt: String,
+        params: GenerationParameters
+    ) {
+        preferencesDataStore.setDraftGenerationSettings(
+            systemPrompt = systemPrompt,
+            temperature = params.temperature,
+            topP = params.topP,
+            topK = params.topK,
+            repeatPenalty = params.repeatPenalty
+        )
     }
 
     suspend fun createConversation(
@@ -560,7 +614,9 @@ class NucleoRepository(
                 threadCountOverride = prefs.threadCountOverride,
                 pinBigCoresAffinity = prefs.pinBigCoresAffinity,
                 useExtraBufts = prefs.useExtraBufts,
-                useMlock = prefs.useMlock
+                useMlock = prefs.useMlock,
+                useMmap = prefs.useMmap,
+                backendMode = prefs.backendMode
             )
         )
         return inferenceEngine.generateStream(request)
@@ -574,6 +630,9 @@ class NucleoRepository(
     suspend fun setDefaultMaxTokens(maxTokens: Int) =
         preferencesDataStore.setDefaultMaxTokens(maxTokens)
 
+    suspend fun setStreamingUpdateIntervalMs(intervalMs: Int) =
+        preferencesDataStore.setStreamingUpdateIntervalMs(intervalMs)
+
     suspend fun setEngineRuntimeSettings(
         kvCacheTypeK: String,
         kvCacheTypeV: String,
@@ -583,7 +642,9 @@ class NucleoRepository(
         threadCountOverride: Int = 0,
         pinBigCoresAffinity: Boolean = true,
         useExtraBufts: Boolean = true,
-        useMlock: Boolean = false
+        useMlock: Boolean = false,
+        useMmap: Boolean = true,
+        backendMode: String = "CPU"
     ) = preferencesDataStore.setEngineRuntimeSettings(
         kvCacheTypeK = kvCacheTypeK,
         kvCacheTypeV = kvCacheTypeV,
@@ -593,7 +654,9 @@ class NucleoRepository(
         threadCountOverride = threadCountOverride,
         pinBigCoresAffinity = pinBigCoresAffinity,
         useExtraBufts = useExtraBufts,
-        useMlock = useMlock
+        useMlock = useMlock,
+        useMmap = useMmap,
+        backendMode = backendMode
     )
 
     private fun estimateTokens(text: String): Int =

@@ -13,7 +13,7 @@ android {
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   val enableLlamaCpp = providers.gradleProperty("enableLlamaCpp").orNull?.toBoolean() == true
-  val enableVulkan = providers.gradleProperty("enableVulkan").orNull?.toBoolean() == true
+  val enableOpenCl = providers.gradleProperty("enableOpenCL").orNull?.toBoolean() ?: true
   val enableMtmd = providers.gradleProperty("enableMtmd").orNull?.toBoolean() ?: true
   val llamaCppDirPath = providers.gradleProperty("llamaCppDir").orNull
     ?: "${rootDir}/third_party/llama.cpp"
@@ -46,7 +46,7 @@ android {
             "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
             "-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16",
             "-DLLAMA_CPP_DIR=$llamaCppDirPath",
-            "-DNUCLEO_ENABLE_VULKAN=${if (enableVulkan) "ON" else "OFF"}",
+            "-DNUCLEO_ENABLE_OPENCL=${if (enableOpenCl) "ON" else "OFF"}",
             "-DNUCLEO_ENABLE_MTMD=${if (enableMtmd) "ON" else "OFF"}"
           )
         }

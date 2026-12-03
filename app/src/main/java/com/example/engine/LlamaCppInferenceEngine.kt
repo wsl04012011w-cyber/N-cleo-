@@ -204,6 +204,12 @@ class LlamaCppInferenceEngine(
     @Volatile
     private var lastLoadedMlock: Boolean = false
 
+    @Volatile
+    private var lastLoadedUseMmap: Boolean = true
+
+    @Volatile
+    private var lastLoadedBackendMode: String = "CPU"
+
     private val _status = MutableStateFlow(EngineState.READY)
     override val status: StateFlow<EngineState> = _status.asStateFlow()
 
@@ -282,6 +288,8 @@ class LlamaCppInferenceEngine(
             lastLoadedAffinity == runtimeConfig.pinBigCoresAffinity &&
             lastLoadedExtraBufts == runtimeConfig.useExtraBufts &&
             lastLoadedMlock == runtimeConfig.useMlock &&
+            lastLoadedUseMmap == runtimeConfig.useMmap &&
+            lastLoadedBackendMode == runtimeConfig.backendMode &&
             _status.value == EngineState.READY
         ) {
             NucleoLogger.i(
@@ -315,7 +323,9 @@ class LlamaCppInferenceEngine(
                             nCtxRequested = ctxSize,
                             kvTypeK = runtimeConfig.kvCacheTypeK,
                             kvTypeV = runtimeConfig.kvCacheTypeV,
-                            flashAttnMode = runtimeConfig.flashAttentionMode
+                            flashAttnMode = runtimeConfig.flashAttentionMode,
+                            backendMode = runtimeConfig.backendMode,
+                            useMmap = runtimeConfig.useMmap
                         )
                         LlamaCppNativeBridge.drainLogsToLogger()
                         if (loaded) {
@@ -332,6 +342,8 @@ class LlamaCppInferenceEngine(
                             lastLoadedAffinity = runtimeConfig.pinBigCoresAffinity
                             lastLoadedExtraBufts = runtimeConfig.useExtraBufts
                             lastLoadedMlock = runtimeConfig.useMlock
+                            lastLoadedUseMmap = runtimeConfig.useMmap
+                            lastLoadedBackendMode = runtimeConfig.backendMode
                             refreshCapabilitiesFromNative()
                             if (_status.value == EngineState.INITIALIZING) {
                                 _status.value = EngineState.READY
@@ -383,6 +395,8 @@ class LlamaCppInferenceEngine(
         lastLoadedAffinity = true
         lastLoadedExtraBufts = true
         lastLoadedMlock = false
+        lastLoadedUseMmap = true
+        lastLoadedBackendMode = "CPU"
         clearThinkingCapability()
     }
 
@@ -548,7 +562,9 @@ class LlamaCppInferenceEngine(
                         lastLoadedThreads == rc.threadCountOverride &&
                         lastLoadedAffinity == rc.pinBigCoresAffinity &&
                         lastLoadedExtraBufts == rc.useExtraBufts &&
-                        lastLoadedMlock == rc.useMlock
+                        lastLoadedMlock == rc.useMlock &&
+                        lastLoadedUseMmap == rc.useMmap &&
+                        lastLoadedBackendMode == rc.backendMode
                     )
                 if (!alreadyLoaded) {
                     _status.value = EngineState.INITIALIZING
@@ -565,7 +581,9 @@ class LlamaCppInferenceEngine(
                     nCtxRequested = initialCtx,
                     kvTypeK = rc.kvCacheTypeK,
                     kvTypeV = rc.kvCacheTypeV,
-                    flashAttnMode = rc.flashAttentionMode
+                    flashAttnMode = rc.flashAttentionMode,
+                    backendMode = rc.backendMode,
+                    useMmap = rc.useMmap
                 )
                 LlamaCppNativeBridge.drainLogsToLogger()
 
@@ -599,7 +617,13 @@ class LlamaCppInferenceEngine(
                 lastLoadedAffinity = rc.pinBigCoresAffinity
                 lastLoadedExtraBufts = rc.useExtraBufts
                 lastLoadedMlock = rc.useMlock
+                lastLoadedUseMmap = rc.useMmap
+                lastLoadedBackendMode = rc.backendMode
                 refreshCapabilitiesFromNative()
+                val effectiveThinkingMode = resolveEffectiveThinkingMode(
+                    request.thinkingMode,
+                    _thinkingCapability.value
+                )
 
                 if (decodedImages.isNotEmpty() && !_visionReady.value) {
                     _status.value = EngineState.READY
@@ -654,7 +678,9 @@ class LlamaCppInferenceEngine(
                             nCtxRequested = targetAdaptedCtx,
                             kvTypeK = rc.kvCacheTypeK,
                             kvTypeV = rc.kvCacheTypeV,
-                            flashAttnMode = rc.flashAttentionMode
+                            flashAttnMode = rc.flashAttentionMode,
+                            backendMode = rc.backendMode,
+                            useMmap = rc.useMmap
                         )
                         LlamaCppNativeBridge.drainLogsToLogger()
                         if (reconfigured) {
@@ -796,7 +822,7 @@ class LlamaCppInferenceEngine(
 
                 NucleoLogger.i(
                     "Inference",
-                    "Disparando nativeGenerateStream final: msgs=${roles.size}, imgs=${decodedImages.size}, promptChars=${contents.sumOf { it.length }}, temp=${request.parameters.temperature}, maxTokens=${request.parameters.maxTokens}, thinking=${request.thinkingMode}, jinja=${rc.useJinjaTemplate}"
+                    "Disparando nativeGenerateStream final: msgs=${roles.size}, imgs=${decodedImages.size}, promptChars=${contents.sumOf { it.length }}, temp=${request.parameters.temperature}, maxTokens=${request.parameters.maxTokens}, thinking=$effectiveThinkingMode, jinja=${rc.useJinjaTemplate}"
                 )
 
                 val firstTokenReceived = AtomicBoolean(false)
@@ -886,7 +912,7 @@ class LlamaCppInferenceEngine(
                         topK = request.parameters.topK,
                         repeatPenalty = request.parameters.repeatPenalty,
                         maxTokens = request.parameters.maxTokens,
-                        thinkingMode = request.thinkingMode,
+                        thinkingMode = effectiveThinkingMode,
                         useJinja = rc.useJinjaTemplate,
                         imageRgbs = imageRgbs,
                         imageWidths = imageWidths,

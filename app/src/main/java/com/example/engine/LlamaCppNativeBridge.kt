@@ -85,7 +85,9 @@ object LlamaCppNativeBridge {
         nCtxRequested: Int,
         kvTypeK: String,
         kvTypeV: String,
-        flashAttnMode: String
+        flashAttnMode: String,
+        backendMode: String,
+        useMmap: Boolean
     ): Boolean
 
     external fun nativeIsVisionReady(): Boolean

@@ -13,7 +13,7 @@ if(NOT EXISTS "${LLAMA_CPP_DIR}/CMakeLists.txt")
     message(FATAL_ERROR "llama.cpp não encontrado em: ${LLAMA_CPP_DIR}")
 endif()
 
-option(NUCLEO_ENABLE_VULKAN "Habilitar backend Vulkan no ggml/llama.cpp" OFF)
+option(NUCLEO_ENABLE_OPENCL "Habilitar backend OpenCL para GPUs Adreno" ON)
 option(NUCLEO_ENABLE_MTMD "Compilar suporte multimodal (libmtmd) para imagens" ON)
 
 # ==============================================================================
@@ -43,7 +43,12 @@ endif()
 
 # 4. Habilita 'common' (para parser Jinja/minja em chat.h) e desativa backends/binários não usados
 set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
-set(GGML_OPENCL OFF CACHE BOOL "" FORCE)
+set(GGML_OPENCL ${NUCLEO_ENABLE_OPENCL} CACHE BOOL "" FORCE)
+if(NUCLEO_ENABLE_OPENCL AND DEFINED ENV{OPENCL_SDK_ROOT})
+    list(PREPEND CMAKE_PREFIX_PATH "$ENV{OPENCL_SDK_ROOT}")
+    set(PREBUILT_LIB_DIR "android_aarch64" CACHE STRING "" FORCE)
+    message(STATUS "[NucleoCMake] Qualcomm OpenCL SDK: $ENV{OPENCL_SDK_ROOT}")
+endif()
 set(GGML_HEXAGON OFF CACHE BOOL "" FORCE)
 set(GGML_CUDA OFF CACHE BOOL "" FORCE)
 set(GGML_BLAS OFF CACHE BOOL "" FORCE)
@@ -64,11 +69,7 @@ set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 
-if(NUCLEO_ENABLE_VULKAN)
-    set(GGML_VULKAN ON CACHE BOOL "" FORCE)
-else()
-    set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
-endif()
+set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
 
 add_subdirectory("${LLAMA_CPP_DIR}" llama.cpp EXCLUDE_FROM_ALL)
 
@@ -80,7 +81,12 @@ elseif(TARGET llama-common)
 endif()
 
 set(NUCLEO_MTMD_TARGET "")
-if(NUCLEO_ENABLE_MTMD AND TARGET mtmd AND EXISTS "${LLAMA_CPP_DIR}/tools/mtmd/mtmd.h")
+if(NUCLEO_ENABLE_MTMD)
+    if(NOT TARGET mtmd OR NOT EXISTS "${LLAMA_CPP_DIR}/tools/mtmd/mtmd.h")
+        message(FATAL_ERROR
+            "NUCLEO_ENABLE_MTMD=ON, mas o target/libmtmd.h não foi disponibilizado pelo llama.cpp. "
+            "Recusando gerar um APK sem suporte multimodal.")
+    endif()
     set(NUCLEO_MTMD_TARGET mtmd)
 endif()
 

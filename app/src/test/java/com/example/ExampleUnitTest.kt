@@ -6,6 +6,8 @@ import com.example.engine.CONTEXT_SIZE_STEPS
 import com.example.engine.EngineRuntimeConfig
 import com.example.engine.FlashAttentionMode
 import com.example.engine.KvCacheType
+import com.example.engine.ThinkingCapability
+import com.example.engine.resolveEffectiveThinkingMode
 import com.example.engine.compressHistoryDeterministically
 import com.example.engine.estimateRamCeilingContext
 import com.example.engine.formatContextTokensLabel
@@ -19,6 +21,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ExampleUnitTest {
+  @Test
+  fun resolveEffectiveThinkingMode_usesModelDefaultForFirstRequest() {
+    val qwenThinking = ThinkingCapability(
+      supportedModes = listOf("off", "on"),
+      defaultMode = "on"
+    )
+
+    assertEquals("on", resolveEffectiveThinkingMode("auto", qwenThinking))
+    assertEquals("off", resolveEffectiveThinkingMode("off", qwenThinking))
+    assertEquals("off", resolveEffectiveThinkingMode("auto", ThinkingCapability()))
+  }
+
   @Test
   fun parseMarkdownBlocks_handlesHeadingsCodeBlocksAndTables() {
     val markdown = """

@@ -3,6 +3,7 @@ package com.example.data.local
 import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -24,7 +25,15 @@ data class UserPreferences(
     val threadCountOverride: Int = 0,
     val pinBigCoresAffinity: Boolean = true,
     val useExtraBufts: Boolean = true,
-    val useMlock: Boolean = false
+    val useMlock: Boolean = false,
+    val useMmap: Boolean = true,
+    val backendMode: String = "CPU",
+    val streamingUpdateIntervalMs: Int = 1000,
+    val draftSystemPrompt: String = "",
+    val draftTemperature: Float = 0.7f,
+    val draftTopP: Float = 0.9f,
+    val draftTopK: Int = 40,
+    val draftRepeatPenalty: Float = 1.1f
 )
 
 class UserPreferencesDataStore(private val context: Context) {
@@ -42,6 +51,16 @@ class UserPreferencesDataStore(private val context: Context) {
         val PIN_BIG_CORES_AFFINITY = booleanPreferencesKey("pin_big_cores_affinity")
         val USE_EXTRA_BUFTS = booleanPreferencesKey("use_extra_bufts")
         val USE_MLOCK = booleanPreferencesKey("use_mlock")
+        val USE_MMAP = booleanPreferencesKey("use_mmap")
+        val BACKEND_MODE = stringPreferencesKey("backend_mode")
+        val STREAMING_UPDATE_INTERVAL_MS = intPreferencesKey("streaming_update_interval_ms")
+        val DRAFT_SYSTEM_PROMPT = stringPreferencesKey("draft_system_prompt")
+        val DRAFT_TEMPERATURE = floatPreferencesKey("draft_temperature")
+        val DRAFT_TOP_P = floatPreferencesKey("draft_top_p")
+        val DRAFT_TOP_K = intPreferencesKey("draft_top_k")
+        val DRAFT_REPEAT_PENALTY = floatPreferencesKey("draft_repeat_penalty")
+        val MODEL_LOAD_IN_PROGRESS = booleanPreferencesKey("model_load_in_progress")
+        val MODEL_RECOVERY_MODE = booleanPreferencesKey("model_recovery_mode")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.dataStore.data.map { prefs ->
@@ -59,8 +78,52 @@ class UserPreferencesDataStore(private val context: Context) {
             threadCountOverride = (prefs[Keys.THREAD_COUNT_OVERRIDE] ?: 0).coerceIn(0, 16),
             pinBigCoresAffinity = prefs[Keys.PIN_BIG_CORES_AFFINITY] ?: true,
             useExtraBufts = prefs[Keys.USE_EXTRA_BUFTS] ?: true,
-            useMlock = prefs[Keys.USE_MLOCK] ?: false
+            useMlock = prefs[Keys.USE_MLOCK] ?: false,
+            useMmap = prefs[Keys.USE_MMAP] ?: true,
+            backendMode = (prefs[Keys.BACKEND_MODE] ?: "CPU").uppercase().let { if (it == "GPU") "GPU" else "CPU" },
+            streamingUpdateIntervalMs = (prefs[Keys.STREAMING_UPDATE_INTERVAL_MS] ?: 1000).coerceIn(100, 10_000),
+            draftSystemPrompt = prefs[Keys.DRAFT_SYSTEM_PROMPT] ?: "",
+            draftTemperature = (prefs[Keys.DRAFT_TEMPERATURE] ?: 0.7f).coerceIn(0f, 2f),
+            draftTopP = (prefs[Keys.DRAFT_TOP_P] ?: 0.9f).coerceIn(0.1f, 1f),
+            draftTopK = (prefs[Keys.DRAFT_TOP_K] ?: 40).coerceIn(1, 100),
+            draftRepeatPenalty = (prefs[Keys.DRAFT_REPEAT_PENALTY] ?: 1.1f).coerceIn(1f, 1.5f)
         )
+    }
+
+    /**
+     * Durable crash marker: if the process dies inside native model loading, this
+     * remains true and the next launch can skip eager preload.
+     */
+    suspend fun beginModelLoadAttempt() {
+        context.dataStore.edit { it[Keys.MODEL_LOAD_IN_PROGRESS] = true }
+    }
+
+    suspend fun finishModelLoadAttempt(success: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs.remove(Keys.MODEL_LOAD_IN_PROGRESS)
+            if (success) {
+                prefs.remove(Keys.MODEL_RECOVERY_MODE)
+            } else {
+                prefs[Keys.MODEL_RECOVERY_MODE] = true
+                prefs[Keys.USE_MLOCK] = false
+            }
+        }
+    }
+
+    suspend fun consumeInterruptedModelLoad(): Boolean {
+        var recoveryRequired = false
+        context.dataStore.edit { prefs ->
+            if (prefs[Keys.MODEL_LOAD_IN_PROGRESS] == true) {
+                prefs[Keys.MODEL_RECOVERY_MODE] = true
+            }
+            prefs.remove(Keys.MODEL_LOAD_IN_PROGRESS)
+            recoveryRequired = prefs[Keys.MODEL_RECOVERY_MODE] == true
+            if (recoveryRequired) {
+                // MLock can keep too many pages resident after a failed load.
+                prefs[Keys.USE_MLOCK] = false
+            }
+        }
+        return recoveryRequired
     }
 
     suspend fun setThemeMode(mode: AppThemeMode) {
@@ -75,6 +138,28 @@ class UserPreferencesDataStore(private val context: Context) {
         context.dataStore.edit { it[Keys.DEFAULT_MAX_TOKENS] = maxTokens.coerceIn(256, 8192) }
     }
 
+    suspend fun setDraftGenerationSettings(
+        systemPrompt: String,
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        repeatPenalty: Float
+    ) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.DRAFT_SYSTEM_PROMPT] = systemPrompt
+            prefs[Keys.DRAFT_TEMPERATURE] = temperature.coerceIn(0f, 2f)
+            prefs[Keys.DRAFT_TOP_P] = topP.coerceIn(0.1f, 1f)
+            prefs[Keys.DRAFT_TOP_K] = topK.coerceIn(1, 100)
+            prefs[Keys.DRAFT_REPEAT_PENALTY] = repeatPenalty.coerceIn(1f, 1.5f)
+        }
+    }
+
+    suspend fun setStreamingUpdateIntervalMs(intervalMs: Int) {
+        context.dataStore.edit {
+            it[Keys.STREAMING_UPDATE_INTERVAL_MS] = intervalMs.coerceIn(100, 10_000)
+        }
+    }
+
     suspend fun setEngineRuntimeSettings(
         kvCacheTypeK: String,
         kvCacheTypeV: String,
@@ -84,7 +169,9 @@ class UserPreferencesDataStore(private val context: Context) {
         threadCountOverride: Int = 0,
         pinBigCoresAffinity: Boolean = true,
         useExtraBufts: Boolean = true,
-        useMlock: Boolean = false
+        useMlock: Boolean = false,
+        useMmap: Boolean = true,
+        backendMode: String = "CPU"
     ) {
         context.dataStore.edit { prefs ->
             prefs[Keys.KV_CACHE_TYPE_K] = kvCacheTypeK
@@ -96,6 +183,8 @@ class UserPreferencesDataStore(private val context: Context) {
             prefs[Keys.PIN_BIG_CORES_AFFINITY] = pinBigCoresAffinity
             prefs[Keys.USE_EXTRA_BUFTS] = useExtraBufts
             prefs[Keys.USE_MLOCK] = useMlock
+            prefs[Keys.USE_MMAP] = useMmap
+            prefs[Keys.BACKEND_MODE] = if (backendMode.equals("GPU", ignoreCase = true)) "GPU" else "CPU"
         }
     }
 }
