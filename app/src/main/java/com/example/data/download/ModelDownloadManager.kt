@@ -15,8 +15,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -62,6 +64,54 @@ class ModelDownloadManager(context: Context) {
 
     private val _mmprojDownloadStates = MutableStateFlow<Map<String, ModelDownloadState>>(emptyMap())
     val mmprojDownloadStates: StateFlow<Map<String, ModelDownloadState>> = _mmprojDownloadStates.asStateFlow()
+
+    /**
+     * Finds the multimodal projector published alongside a Hugging Face GGUF model.
+     * llama.cpp's mtmd backend consumes this as a separate GGUF for supported VL families.
+     */
+    suspend fun discoverMmprojUrl(repoSlug: String): String? = withContext(Dispatchers.IO) {
+        val slug = repoSlug.trim()
+        if (!slug.matches(Regex("[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"))) return@withContext null
+
+        try {
+            val request = Request.Builder()
+                .url("https://huggingface.co/api/models/$slug?blobs=false")
+                .header("User-Agent", "NucleoChat-Android/1.0")
+                .build()
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    NucleoLogger.w("Vision", "Consulta de arquivos de $slug falhou (HTTP ${response.code})")
+                    return@withContext null
+                }
+                val json = JSONObject(response.body?.string().orEmpty())
+                val siblings = json.optJSONArray("siblings") ?: return@withContext null
+                val candidates = (0 until siblings.length()).mapNotNull { index ->
+                    siblings.optJSONObject(index)?.optString("rfilename")
+                        ?.takeIf { name ->
+                            name.isNotBlank() &&
+                                name.substringAfterLast('/').startsWith("mmproj", ignoreCase = true) &&
+                                name.endsWith(".gguf", ignoreCase = true)
+                        }
+                }
+                val selected = candidates.sortedBy { name ->
+                    when {
+                        name.contains("BF16", true) -> 0
+                        name.contains("F16", true) -> 1
+                        name.contains("F32", true) -> 2
+                        name.contains("Q8_0", true) -> 3
+                        else -> 4
+                    }
+                }.firstOrNull() ?: return@withContext null
+                val encodedPath = selected.split('/').joinToString("/") { part ->
+                    java.net.URLEncoder.encode(part, Charsets.UTF_8.name()).replace("+", "%20")
+                }
+                "https://huggingface.co/$slug/resolve/main/$encodedPath"
+            }
+        } catch (t: Throwable) {
+            NucleoLogger.w("Vision", "Falha ao descobrir mmproj em $slug: ${t.message}")
+            null
+        }
+    }
 
     fun startDownload(
         modelId: String,
