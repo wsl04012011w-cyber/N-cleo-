@@ -148,7 +148,13 @@ jobs:
           else
             OPENCL_FLAG="true"
           fi
-          MTMD_FLAG="${{ inputs.enable_mtmd != false }}"
+          # Pull-request and push builds must include libmtmd. The workflow_dispatch
+          # input is the only path allowed to explicitly disable multimodal support.
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            MTMD_FLAG="${{ inputs.enable_mtmd }}"
+          else
+            MTMD_FLAG="true"
+          fi
 
           if [ "$VARIANT" = "release" ]; then
             if [ -n "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" ]; then
