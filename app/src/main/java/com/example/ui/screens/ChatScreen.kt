@@ -374,9 +374,12 @@ fun ChatScreen(
     }
 
     if (showPlusSheet) {
+        // A persisted mmproj path is sufficient to allow image selection.
+        // The native mtmd context is initialized lazily by generateStream as well;
+        // gating the picker on visionReady prevented users from sending images
+        // immediately after importing the projector.
         val hasMmprojConfigured = readyModel != null &&
-            !readyModel.mmprojFilePath.isNullOrBlank() &&
-            visionReady
+            !readyModel.mmprojFilePath.isNullOrBlank()
         val canConfigureVision = readyModel != null && (
             readyModel.supportsVision ||
                 readyModel.mmprojUrl.isNotBlank() ||
