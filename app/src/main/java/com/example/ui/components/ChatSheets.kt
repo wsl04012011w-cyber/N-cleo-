@@ -483,7 +483,7 @@ fun QuickPlusActionsSheet(
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
                             text = when {
-                                activeModelVisionReady -> "Visão pronta em $activeModelName (mmproj carregado)"
+                                activeModelVisionReady -> "Projetor mmproj instalado; pronto para envio"
                                 activeModelSupportsVision -> "Requer projetor mmproj — toque para configurar"
                                 else -> "Indisponível: $activeModelName sem projetor de visão"
                             },
