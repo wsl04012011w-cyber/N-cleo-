@@ -183,8 +183,27 @@ class NucleoRepository(
             )
             modelSlotDao.clearActive()
             modelSlotDao.markActive(slot.id)
-            if (slot.mmprojUrl.isNotBlank() && slot.mmprojFilePath.isNullOrBlank()) {
-                downloadMmproj(slot.id, slot.mmprojUrl)
+            if (slot.mmprojFilePath.isNullOrBlank()) {
+                val knownMmprojUrl = slot.mmprojUrl.takeIf { it.isNotBlank() }
+                val discoveredMmprojUrl = knownMmprojUrl
+                    ?: if (slot.supportsVision) {
+                        modelDownloadManager.discoverMmprojUrl(slot.repoSlug)
+                    } else {
+                        null
+                    }
+
+                if (!discoveredMmprojUrl.isNullOrBlank()) {
+                    NucleoLogger.i(
+                        "Vision",
+                        "Projetor multimodal encontrado automaticamente para ${slot.displayName}: $discoveredMmprojUrl"
+                    )
+                    downloadMmproj(slot.id, discoveredMmprojUrl)
+                } else if (slot.supportsVision) {
+                    NucleoLogger.w(
+                        "Vision",
+                        "Nenhum mmproj GGUF encontrado em ${slot.repoSlug}. Importação manual continua disponível."
+                    )
+                }
             }
         }
     }
