@@ -433,9 +433,15 @@ class NucleoViewModel(
 
         activeGenerationJob?.cancel()
         activeGenerationJob = viewModelScope.launch {
-            val modelSlot = activeModelSlot.value?.takeIf {
-                it.isInstalled && !it.localFilePath.isNullOrBlank()
-            } ?: repository.getActiveModelSlot()
+            // Read the active slot directly from Room at send time. The StateFlow
+            // snapshot can briefly lag behind an mmproj import/update; using that
+            // stale entity drops mmprojFilePath and makes the engine report that
+            // no projector is configured.
+            val modelSlot = repository.getActiveModelSlot()
+                ?.takeIf { it.isInstalled && !it.localFilePath.isNullOrBlank() }
+                ?: activeModelSlot.value?.takeIf {
+                    it.isInstalled && !it.localFilePath.isNullOrBlank()
+                }
 
             if (modelSlot == null) {
                 NucleoLogger.i("Chat", "Envio bloqueado: nenhum modelo GGUF instalado/selecionado")
