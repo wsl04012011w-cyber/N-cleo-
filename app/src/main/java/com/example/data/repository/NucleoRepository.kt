@@ -183,29 +183,36 @@ class NucleoRepository(
             )
             modelSlotDao.clearActive()
             modelSlotDao.markActive(slot.id)
-            if (slot.mmprojFilePath.isNullOrBlank()) {
-                val knownMmprojUrl = slot.mmprojUrl.takeIf { it.isNotBlank() }
-                val discoveredMmprojUrl = knownMmprojUrl
-                    ?: if (slot.supportsVision) {
-                        modelDownloadManager.discoverMmprojUrl(slot.repoSlug)
-                    } else {
-                        null
-                    }
-
-                if (!discoveredMmprojUrl.isNullOrBlank()) {
-                    NucleoLogger.i(
-                        "Vision",
-                        "Projetor multimodal encontrado automaticamente para ${slot.displayName}: $discoveredMmprojUrl"
-                    )
-                    downloadMmproj(slot.id, discoveredMmprojUrl)
-                } else if (slot.supportsVision) {
-                    NucleoLogger.w(
-                        "Vision",
-                        "Nenhum mmproj GGUF encontrado em ${slot.repoSlug}. Importação manual continua disponível."
-                    )
-                }
-            }
+            ensureVisionProjectorDownload(slot.id)
         }
+    }
+
+    /**
+     * Starts automatic projector discovery/download for supported VL models.
+     * Returns false while a download is being started, so callers can defer
+     * model preload until the matching projector has finished loading.
+     */
+    suspend fun ensureVisionProjectorDownload(slotId: String): Boolean {
+        val slot = modelSlotDao.getById(slotId) ?: return true
+        if (!slot.supportsVision || !slot.mmprojFilePath.isNullOrBlank()) return true
+
+        val url = slot.mmprojUrl.takeIf { it.isNotBlank() }
+            ?: modelDownloadManager.discoverMmprojUrl(slot.repoSlug)
+
+        if (url.isNullOrBlank()) {
+            NucleoLogger.w(
+                "Vision",
+                "Nenhum mmproj GGUF encontrado automaticamente para ${slot.displayName} em ${slot.repoSlug}; importação manual disponível."
+            )
+            return true
+        }
+
+        NucleoLogger.i(
+            "Vision",
+            "Projetor multimodal encontrado automaticamente para ${slot.displayName}: $url"
+        )
+        downloadMmproj(slot.id, url)
+        return false
     }
 
     suspend fun downloadMmproj(slotId: String, customUrl: String? = null) {
