@@ -81,7 +81,12 @@ elseif(TARGET llama-common)
 endif()
 
 set(NUCLEO_MTMD_TARGET "")
-if(NUCLEO_ENABLE_MTMD AND TARGET mtmd AND EXISTS "${LLAMA_CPP_DIR}/tools/mtmd/mtmd.h")
+if(NUCLEO_ENABLE_MTMD)
+    if(NOT TARGET mtmd OR NOT EXISTS "${LLAMA_CPP_DIR}/tools/mtmd/mtmd.h")
+        message(FATAL_ERROR
+            "NUCLEO_ENABLE_MTMD=ON, mas o target/libmtmd.h não foi disponibilizado pelo llama.cpp. "
+            "Recusando gerar um APK sem suporte multimodal.")
+    endif()
     set(NUCLEO_MTMD_TARGET mtmd)
 endif()
 
