@@ -173,12 +173,18 @@ void ensure_backend_init() {
         const bool has_fp16 = info_str.find("FP16_VA = 1") != std::string::npos;
         const bool has_kleidiai = info_str.find("KLEIDIAI = 1") != std::string::npos;
         const bool has_repack = info_str.find("REPACK = 1") != std::string::npos;
-        LOGI("llama_backend_init concluído; gpu_offload=%d | DOTPROD=%d FP16_VA=%d KLEIDIAI=%d REPACK=%d",
+#ifdef NUCLEO_HAS_MTMD
+        constexpr int has_mtmd = 1;
+#else
+        constexpr int has_mtmd = 0;
+#endif
+        LOGI("llama_backend_init concluído; gpu_offload=%d | DOTPROD=%d FP16_VA=%d KLEIDIAI=%d REPACK=%d MTMD=%d",
              llama_supports_gpu_offload() ? 1 : 0,
              has_dotprod ? 1 : 0,
              has_fp16 ? 1 : 0,
              has_kleidiai ? 1 : 0,
-             has_repack ? 1 : 0);
+             has_repack ? 1 : 0,
+             has_mtmd);
         if (!info_str.empty()) {
             LOGI("SystemInfo: %s", info_str.c_str());
         }
@@ -1204,14 +1210,18 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
         }
         const bool vision_needs_larger_ubatch =
             (g_mtmd_ctx != nullptr && mtmd_support_vision(g_mtmd_ctx) && llama_n_ubatch(g_ctx) < 1024);
+        const char * mmproj_label = mmproj_path.empty()
+            ? (g_loaded_vision_is_integrated ? "integrated" : "none")
+            : mmproj_path.c_str();
 #else
         const bool vision_needs_larger_ubatch = false;
+        const char * mmproj_label = "disabled";
 #endif
         if (!vision_needs_larger_ubatch) {
             LOGI("nativeLoadModel: reutilizando modelo já em memória (%s, n_ctx=%d, n_ubatch=%u, kv=%s/%s, fa=%s, threads=%d, affinity=%d, extra_bufts=%d, mlock=%d, mmproj=%s)",
                  model_path.c_str(), target_ctx, llama_n_ubatch(g_ctx), kv_k_label.c_str(), kv_v_label.c_str(), fa_label.c_str(),
                  resolved_threads, pin_affinity ? 1 : 0, allow_extra_bufts ? 1 : 0, use_mlock ? 1 : 0,
-                 mmproj_path.empty() ? (g_loaded_vision_is_integrated ? "integrated" : "none") : mmproj_path.c_str());
+                 mmproj_label);
             return JNI_TRUE;
         }
         LOGI("nativeLoadModel: recriando contexto para ampliar n_ubatch p/ visão (atual=%u -> 1024)", llama_n_ubatch(g_ctx));

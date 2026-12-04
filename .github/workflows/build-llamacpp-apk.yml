@@ -117,8 +117,16 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           VARIANT="${{ inputs.build_variant || 'release' }}"
-          VULKAN_FLAG="${{ inputs.enable_vulkan || false }}"
-          MTMD_FLAG="${{ inputs.enable_mtmd != false }}"
+          if [ "${{ inputs.enable_vulkan }}" = "true" ]; then
+            VULKAN_FLAG="true"
+          else
+            VULKAN_FLAG="false"
+          fi
+          if [ "${{ inputs.enable_mtmd }}" = "false" ]; then
+            MTMD_FLAG="false"
+          else
+            MTMD_FLAG="true"
+          fi
 
           if [ "$VARIANT" = "release" ]; then
             if [ -n "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" ]; then
