@@ -17,6 +17,7 @@
 #include <sched.h>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -581,6 +582,7 @@ bool model_may_have_integrated_vision_locked() {
     if (g_model == nullptr) return false;
     if (g_cached_tmpl_lower.find("<|vision_start|>") != std::string::npos ||
         g_cached_tmpl_lower.find("<|image_pad|>") != std::string::npos ||
+        g_cached_tmpl_lower.find("<|image|>") != std::string::npos ||
         g_cached_tmpl_lower.find("<image>") != std::string::npos ||
         g_cached_tmpl_lower.find("<start_of_image>") != std::string::npos ||
         g_cached_tmpl_lower.find("<|img|>") != std::string::npos ||
@@ -942,13 +944,16 @@ std::vector<std::string> detect_thinking_modes_locked() {
         }
     }
 
-    // 2. Verifica suporte binário a thinking pelo template do GGUF (enable_thinking / <think> / <|think|> / <thought>)
+    // 2. Verifica suporte binário a thinking pelo template do GGUF (enable_thinking / <think> / <|think|> / <thought> / <|channel>thought)
     bool supports_binary =
         (tmpl_lower.find("enable_thinking") != std::string::npos) ||
         (tmpl_lower.find("<think>") != std::string::npos) ||
         (tmpl_lower.find("</think>") != std::string::npos) ||
         (tmpl_lower.find("<|think|>") != std::string::npos) ||
-        (tmpl_lower.find("<thought>") != std::string::npos);
+        (tmpl_lower.find("<thought>") != std::string::npos) ||
+        (tmpl_lower.find("<|channel>thought") != std::string::npos) ||
+        (tmpl_lower.find("<channel|>") != std::string::npos) ||
+        (tmpl_lower.find("<|channel|>thought") != std::string::npos);
 
     if (!supports_binary) {
         const char * default_tmpl = llama_model_chat_template(g_model, nullptr);
@@ -982,7 +987,9 @@ std::vector<std::string> detect_thinking_modes_locked() {
             std::string rendered_lower = to_lower_ascii(rendered_probe);
             if (rendered_lower.find("<think>") != std::string::npos ||
                 rendered_lower.find("<|think|>") != std::string::npos ||
-                rendered_lower.find("<thought>") != std::string::npos) {
+                rendered_lower.find("<thought>") != std::string::npos ||
+                rendered_lower.find("<|channel>thought") != std::string::npos ||
+                rendered_lower.find("<channel|>") != std::string::npos) {
                 supports_binary = true;
             }
         }
@@ -994,13 +1001,124 @@ std::vector<std::string> detect_thinking_modes_locked() {
     return {};
 }
 
+size_t find_last_assistant_turn_pos(const std::string & prompt_text) {
+    static const char * kRoleMarkers[] = {
+        "<|turn>model",
+        "<start_of_turn>model",
+        "<|im_start|>assistant",
+        "<|start_header_id|>assistant",
+        "<|assistant|>",
+        "[|assistant|]",
+        "<|start|>assistant"
+    };
+    size_t best_pos = std::string::npos;
+    for (const char * marker : kRoleMarkers) {
+        const size_t pos = prompt_text.rfind(marker);
+        if (pos != std::string::npos && (best_pos == std::string::npos || pos > best_pos)) {
+            best_pos = pos;
+        }
+    }
+    if (best_pos != std::string::npos) {
+        return best_pos;
+    }
+    return prompt_text.rfind("assistant");
+}
+
+std::string detect_prompt_open_think_tag(const std::string & prompt_text) {
+    const size_t last_turn = find_last_assistant_turn_pos(prompt_text);
+    if (last_turn == std::string::npos) return {};
+
+    const size_t ch_open = prompt_text.find("<|channel>thought", last_turn);
+    if (ch_open != std::string::npos && prompt_text.find("<channel|>", ch_open) == std::string::npos) {
+        return "<|channel>thought\n";
+    }
+    const size_t ch_pipe_open = prompt_text.find("<|channel|>thought", last_turn);
+    if (ch_pipe_open != std::string::npos &&
+        prompt_text.find("<|channel|>", ch_pipe_open + 18) == std::string::npos &&
+        prompt_text.find("<channel|>", ch_pipe_open + 18) == std::string::npos) {
+        return "<|channel|>thought\n";
+    }
+    const size_t think_open = prompt_text.find("<think>", last_turn);
+    if (think_open != std::string::npos && prompt_text.find("</think>", think_open) == std::string::npos) {
+        return "<think>\n";
+    }
+    const size_t thought_open = prompt_text.find("<thought>", last_turn);
+    if (thought_open != std::string::npos && prompt_text.find("</thought>", thought_open) == std::string::npos) {
+        return "<thought>\n";
+    }
+    return {};
+}
+
+bool contains_open_thinking_tag(const std::string & text) {
+    return text.find("<think>") != std::string::npos ||
+           text.find("<|channel>thought") != std::string::npos ||
+           text.find("<|channel|>thought") != std::string::npos ||
+           text.find("<thought>") != std::string::npos ||
+           text.find("<|channel|>analysis<|message|>") != std::string::npos;
+}
+
+bool contains_close_thinking_tag(const std::string & text) {
+    return text.find("</think>") != std::string::npos ||
+           text.find("<channel|>") != std::string::npos ||
+           text.find("</thought>") != std::string::npos ||
+           text.find("<|/think|>") != std::string::npos ||
+           text.find("<|channel|>final<|message|>") != std::string::npos;
+}
+
 void apply_thinking_mode_to_prompt(
     std::string & prompt_text,
     const std::string & tmpl_lower,
-    const std::string & raw_mode
+    const std::string & raw_mode,
+    bool used_jinja
 ) {
     if (raw_mode.empty()) return;
     const std::string mode = to_lower_ascii(raw_mode);
+
+    const bool tmpl_is_gemma_channel =
+        (tmpl_lower.find("<|channel>thought") != std::string::npos) ||
+        (tmpl_lower.find("<channel|>") != std::string::npos) ||
+        (tmpl_lower.find("<|think|>") != std::string::npos);
+
+    if (tmpl_is_gemma_channel) {
+        // Gemma 4 controla thinking via <|think|> no turno system e usa <|channel>thought ... <channel|>;
+        // nunca injetar <think> estilo Qwen no prompt do Gemma 4.
+        if (!used_jinja) {
+            if (mode == "off") {
+                const size_t think_tok = prompt_text.find("<|think|>");
+                if (think_tok != std::string::npos) {
+                    prompt_text.erase(think_tok, 9);
+                }
+                const size_t last_turn = find_last_assistant_turn_pos(prompt_text);
+                if (last_turn != std::string::npos) {
+                    const size_t ch_open = prompt_text.find("<|channel>thought", last_turn);
+                    if (ch_open != std::string::npos && prompt_text.find("<channel|>", ch_open) == std::string::npos) {
+                        if (!prompt_text.empty() && prompt_text.back() != '\n') {
+                            prompt_text += "\n";
+                        }
+                        prompt_text += "<channel|>\n";
+                    }
+                }
+            } else {
+                if (prompt_text.find("<|think|>") == std::string::npos) {
+                    const size_t sys_nl = prompt_text.find("<|turn>system\n");
+                    if (sys_nl != std::string::npos) {
+                        prompt_text.insert(sys_nl + 14, "<|think|>");
+                    } else {
+                        const size_t sys_pos = prompt_text.find("<|turn>system");
+                        if (sys_pos != std::string::npos) {
+                            prompt_text.insert(sys_pos + 13, "\n<|think|>");
+                        } else {
+                            const size_t usr_pos = prompt_text.find("<|turn>user");
+                            if (usr_pos != std::string::npos) {
+                                prompt_text.insert(usr_pos, "<|turn>system\n<|think|><turn|>\n");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
 
     const bool tmpl_has_think_tags =
         (tmpl_lower.find("<think>") != std::string::npos) &&
@@ -1043,7 +1161,7 @@ void apply_thinking_mode_to_prompt(
         }
     }
 
-    const size_t last_ass = prompt_text.rfind("assistant");
+    const size_t last_ass = find_last_assistant_turn_pos(prompt_text);
     if (last_ass == std::string::npos) return;
 
     const size_t open_pos = prompt_text.find("<think>", last_ass);
@@ -1688,12 +1806,11 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
     if (g_cached_tmpl_lower.empty()) {
         g_cached_tmpl_lower = to_lower_ascii(collect_combined_template_locked());
     }
-    apply_thinking_mode_to_prompt(prompt_text, g_cached_tmpl_lower, thinking_mode);
+    const bool rendered_with_jinja = (std::strcmp(template_source, "GGUF-Jinja") == 0);
+    apply_thinking_mode_to_prompt(prompt_text, g_cached_tmpl_lower, thinking_mode, rendered_with_jinja);
 
-    const size_t last_ass_pos = prompt_text.rfind("assistant");
-    const bool prompt_opens_think = (last_ass_pos != std::string::npos) &&
-        (prompt_text.find("<think>", last_ass_pos) != std::string::npos) &&
-        (prompt_text.find("</think>", last_ass_pos) == std::string::npos);
+    const std::string prompt_open_think_tag = detect_prompt_open_think_tag(prompt_text);
+    const bool prompt_opens_think = !prompt_open_think_tag.empty();
 
     const llama_vocab * vocab = llama_model_get_vocab(g_model);
     const int32_t n_ctx = static_cast<int32_t>(llama_n_ctx(g_ctx));
@@ -2057,12 +2174,12 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
 
         if (prompt_opens_think && !emitted_think_header) {
             emitted_think_header = true;
-            if (emit_bytes_span_to_callback(env, callback, on_token_method, "<think>\n", 8)) {
+            if (emit_bytes_span_to_callback(env, callback, on_token_method, prompt_open_think_tag.data(), prompt_open_think_tag.size())) {
                 ++emitted_callbacks;
             }
         }
 
-        // special=true garante emissão literal de </think> e <think> no Qwen 3.5 (EOG já foi filtrado acima)
+        // special=true garante emissão literal de </think>, <think>, <|channel>, <channel|> (EOG já foi filtrado acima)
         int32_t n_piece = llama_token_to_piece(
             vocab,
             new_token,
@@ -2084,20 +2201,26 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
         }
 
         if (n_piece > 0) {
+            const std::string_view piece_sv(piece_buf.data(), static_cast<size_t>(n_piece));
+            if (piece_sv == "<turn|>" || piece_sv == "<end_of_turn>" ||
+                piece_sv == "<|im_end|>" || piece_sv == "<|eot_id|>") {
+                LOGI("Token de fim de turno (%.*s) atingido no passo %d", static_cast<int>(piece_sv.size()), piece_sv.data(), step);
+                break;
+            }
             tag_scan_tail.append(piece_buf.data(), static_cast<size_t>(n_piece));
             if (tag_scan_tail.size() > 64) {
                 tag_scan_tail.erase(0, tag_scan_tail.size() - 64);
             }
-            if (!saw_open_think && tag_scan_tail.find("<think>") != std::string::npos) {
+            if (!saw_open_think && contains_open_thinking_tag(tag_scan_tail)) {
                 saw_open_think = true;
                 const int32_t extended = std::min<int32_t>(available_gen, std::max<int32_t>(requested_gen, 1536));
                 if (extended > safe_max_tokens) {
                     safe_max_tokens = extended;
-                    LOGI("Thinking detectado no stream; budget ajustado para %d tokens (available=%d)",
+                    LOGI("Thinking/channel detectado no stream; budget ajustado para %d tokens (available=%d)",
                          safe_max_tokens, available_gen);
                 }
             }
-            if (saw_open_think && !saw_close_think && tag_scan_tail.find("</think>") != std::string::npos) {
+            if (saw_open_think && !saw_close_think && contains_close_thinking_tag(tag_scan_tail)) {
                 saw_close_think = true;
                 const int32_t post_think_floor = std::min<int32_t>(
                     available_gen,
@@ -2106,7 +2229,7 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
                 if (post_think_floor > safe_max_tokens) {
                     safe_max_tokens = post_think_floor;
                 }
-                LOGI("</think> detectado no passo %d; reserva para resposta=%d tokens",
+                LOGI("Fechamento de thinking/channel detectado no passo %d; reserva para resposta=%d tokens",
                      step, safe_max_tokens - step);
             }
 
@@ -2115,9 +2238,13 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
             const auto since_last_emit_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 now_tick - last_emit_at
             ).count();
-            const bool should_flush_jni = (emitted_callbacks == 0) ||
+            const bool holds_incomplete_channel_prefix =
+                (pending_utf8 == "<|channel>" || pending_utf8 == "<|channel|>");
+            const bool should_flush_jni = !holds_incomplete_channel_prefix && (
+                (emitted_callbacks == 0) ||
                 (pending_utf8.size() >= 32) ||
-                (since_last_emit_ms >= 60);
+                (since_last_emit_ms >= 60)
+            );
             if (should_flush_jni) {
                 const size_t valid_len = valid_utf8_prefix_len(pending_utf8);
                 if (valid_len > 0) {

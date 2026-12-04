@@ -179,7 +179,72 @@ class ExampleUnitTest {
     assertTrue(detectVisionSupportHint("Qwen3-VL-2B-Instruct-Q4_K_M"))
     assertTrue(detectVisionSupportHint("MiniCPM-V-2_6-Q4_K_M"))
     assertTrue(detectVisionSupportHint("gemma-3n-E2B-it-Q4_K_M"))
+    assertTrue(detectVisionSupportHint("gemma-4-E2B-it-Q4_K_M"))
+    assertTrue(detectVisionSupportHint("gemma-4-E4B-it-Q4_K_M"))
     assertFalse(detectVisionSupportHint("gemma-3-1b-it-Q4_K_M"))
     assertFalse(detectVisionSupportHint("Llama-3.2-3B-Instruct-Q4_K_M"))
+  }
+
+  @Test
+  fun splitAssistantContent_handlesGemma4ChannelThinkingAndEmptyStubs() {
+    val prefixPending = splitAssistantContent("<|channel>", isCurrentlyStreaming = true)
+    assertTrue(prefixPending.isThinking)
+    assertTrue(prefixPending.isThinkingInProgress)
+    assertEquals("", prefixPending.mainBody)
+
+    val streaming = splitAssistantContent(
+      "<|channel>thought\nAvaliando opções para o Gemma E2B...",
+      isCurrentlyStreaming = true
+    )
+    assertTrue(streaming.isThinking)
+    assertTrue(streaming.isThinkingInProgress)
+    assertEquals("Avaliando opções para o Gemma E2B...", streaming.collapsibleBody)
+    assertEquals("", streaming.mainBody)
+
+    val completed = splitAssistantContent(
+      "<|channel>thought\nPasso 1\nPasso 2\n<channel|>\nResposta final do Gemma 4.",
+      isCurrentlyStreaming = false
+    )
+    assertTrue(completed.isThinking)
+    assertFalse(completed.isThinkingInProgress)
+    assertEquals("Passo 1\nPasso 2", completed.collapsibleBody)
+    assertEquals("Resposta final do Gemma 4.", completed.mainBody)
+
+    val emptyStub = splitAssistantContent(
+      "<|channel>thought\n<channel|>\nResposta direta sem pensamento.",
+      isCurrentlyStreaming = false
+    )
+    assertFalse(emptyStub.isThinking)
+    assertFalse(emptyStub.isThinkingInProgress)
+    assertEquals("Resposta direta sem pensamento.", emptyStub.mainBody)
+
+    val harmony = splitAssistantContent(
+      "<|channel|>analysis<|message|>Raciocínio interno.<|end|><|start|>assistant<|channel|>final<|message|>Resposta Harmony.",
+      isCurrentlyStreaming = false
+    )
+    assertTrue(harmony.isThinking)
+    assertEquals("Raciocínio interno.", harmony.collapsibleBody)
+    assertEquals("Resposta Harmony.", harmony.mainBody)
+  }
+
+  @Test
+  fun compressHistoryDeterministically_stripsGemmaChannelThinkingBlocks() {
+    val older = listOf(
+      MessageEntity(
+        conversationId = "c2",
+        role = MessageRole.USER,
+        content = "Explique coroutineScope."
+      ),
+      MessageEntity(
+        conversationId = "c2",
+        role = MessageRole.ASSISTANT,
+        content = "<|channel>thought\nPensamento secreto Gemma E2B\n<channel|>\ncoroutineScope cria um escopo filho estruturado."
+      )
+    )
+    val compressed = compressHistoryDeterministically(older, maxChars = 400)
+    assertFalse(compressed.contains("Pensamento secreto Gemma E2B"))
+    assertFalse(compressed.contains("<|channel>"))
+    assertFalse(compressed.contains("<channel|>"))
+    assertTrue(compressed.contains("coroutineScope cria um escopo filho estruturado."))
   }
 }

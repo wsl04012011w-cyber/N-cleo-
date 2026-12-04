@@ -38,7 +38,7 @@ internal fun detectVisionSupportHint(hint: String): Boolean {
 }
 
 private val VISION_HINT_REGEX = Regex(
-    "(^|[^a-z0-9])(vision|vl|vlm|omni|omini|llava|minicpm|smolvlm|internvl|molmo|pixtral|paligemma|gemma[-_]?3n|qwen[-_.]?3\\.5|qwen[-_.]?2\\.?5[-_.]?vl|qwen[-_.]?3[-_.]?vl|multimodal|janus)([^a-z0-9]|$)",
+    "(^|[^a-z0-9])(vision|vl|vlm|omni|omini|llava|minicpm|smolvlm|internvl|molmo|pixtral|paligemma|gemma[-_]?3n|gemma[-_]?4|e[24]b|qwen[-_.]?3\\.5|qwen[-_.]?2\\.?5[-_.]?vl|qwen[-_.]?3[-_.]?vl|multimodal|janus)([^a-z0-9]|$)",
     RegexOption.IGNORE_CASE
 )
 

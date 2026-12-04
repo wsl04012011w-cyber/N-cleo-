@@ -752,6 +752,49 @@ internal data class AssistantSectionSplit(
     val isThinkingInProgress: Boolean = false
 )
 
+private data class ThinkingTagPair(
+    val openTag: String,
+    val closeTag: String,
+    val allowUnopenedClose: Boolean = false
+)
+
+private val THINKING_TAG_PAIRS = listOf(
+    ThinkingTagPair("<|channel>thought", "<channel|>", allowUnopenedClose = true),
+    ThinkingTagPair("<|channel>thought", "<|channel|>", allowUnopenedClose = false),
+    ThinkingTagPair("<|channel|>thought", "<|channel|>", allowUnopenedClose = false),
+    ThinkingTagPair("<|channel|>thought", "<channel|>", allowUnopenedClose = true),
+    ThinkingTagPair("<|channel>thinking", "<channel|>", allowUnopenedClose = true),
+    ThinkingTagPair("<|channel>reasoning", "<channel|>", allowUnopenedClose = true),
+    ThinkingTagPair("<|channel|>analysis<|message|>", "<|end|>", allowUnopenedClose = false),
+    ThinkingTagPair("<|channel|>analysis", "<|channel|>final<|message|>", allowUnopenedClose = false),
+    ThinkingTagPair("<think>", "</think>", allowUnopenedClose = true),
+    ThinkingTagPair("<|think|>", "<|/think|>", allowUnopenedClose = true),
+    ThinkingTagPair("<thought>", "</thought>", allowUnopenedClose = true)
+)
+
+private val INCOMPLETE_CHANNEL_STREAM_PREFIX = Regex(
+    "^\\s*<\\|channel\\|?>(?:[a-zA-Z]{0,12})$"
+)
+
+private fun cleanChannelControlTail(text: String): String {
+    var cleaned = text.trimStart()
+    val channelPrefixes = listOf(
+        "<|start|>assistant<|channel|>final<|message|>",
+        "<|channel|>final<|message|>",
+        "<|channel>final",
+        "<|message|>"
+    )
+    for (prefix in channelPrefixes) {
+        if (cleaned.startsWith(prefix)) {
+            cleaned = cleaned.removePrefix(prefix).trimStart()
+        }
+    }
+    return cleaned
+        .replace("<turn|>", "")
+        .replace("<end_of_turn>", "")
+        .trim()
+}
+
 internal fun splitAssistantContent(
     content: String,
     isCurrentlyStreaming: Boolean
@@ -769,44 +812,120 @@ internal fun splitAssistantContent(
         }
     }
 
-    val tagPairs = listOf(
-        "<think>" to "</think>",
-        "<|think|>" to "<|/think|>",
-        "<thought>" to "</thought>"
-    )
-
-    for ((openTag, closeTag) in tagPairs) {
-        val openIdx = content.indexOf(openTag)
-        val closeIdx = content.indexOf(closeTag)
-
-        if (closeIdx >= 0) {
-            val thinkStart = if (openIdx in 0 until closeIdx) openIdx + openTag.length else 0
-            val thinkingBody = content.substring(thinkStart, closeIdx).trim()
-            val answerBody = content.substring(closeIdx + closeTag.length).trimStart()
-            return AssistantSectionSplit(
-                headerTitle = "Pensamento",
-                collapsibleBody = thinkingBody,
-                mainBody = answerBody,
-                isThinking = true,
-                isThinkingInProgress = false
-            )
-        }
-
-        if (openIdx >= 0) {
-            val beforeThink = content.substring(0, openIdx).trim()
-            val thinkingBody = content.substring(openIdx + openTag.length).trimStart()
-            val header = if (isCurrentlyStreaming) "Pensando..." else "Pensamento"
-            return AssistantSectionSplit(
-                headerTitle = header,
-                collapsibleBody = thinkingBody,
-                mainBody = beforeThink,
-                isThinking = true,
-                isThinkingInProgress = isCurrentlyStreaming
-            )
-        }
+    if (isCurrentlyStreaming && INCOMPLETE_CHANNEL_STREAM_PREFIX.matches(content)) {
+        return AssistantSectionSplit(
+            headerTitle = "Pensando...",
+            collapsibleBody = "",
+            mainBody = "",
+            isThinking = true,
+            isThinkingInProgress = true
+        )
     }
 
-    return AssistantSectionSplit("", "", content)
+    data class TagMatch(
+        val pair: ThinkingTagPair,
+        val openIdx: Int,
+        val closeIdx: Int
+    )
+
+    val thoughtParts = mutableListOf<String>()
+    val mainParts = mutableListOf<String>()
+    var remaining = content
+    var anyTagMatched = false
+    var isInProgress = false
+
+    while (remaining.isNotEmpty()) {
+        val matches = THINKING_TAG_PAIRS.mapNotNull { pair ->
+            val openIdx = remaining.indexOf(pair.openTag)
+            val closeIdx = if (openIdx >= 0) {
+                remaining.indexOf(pair.closeTag, startIndex = openIdx + pair.openTag.length)
+            } else if (pair.allowUnopenedClose) {
+                remaining.indexOf(pair.closeTag)
+            } else {
+                -1
+            }
+            if (openIdx >= 0 || closeIdx >= 0) TagMatch(pair, openIdx, closeIdx) else null
+        }
+        if (matches.isEmpty()) break
+
+        val bestClosed = matches
+            .filter { it.closeIdx >= 0 }
+            .minWithOrNull(
+                compareBy<TagMatch>(
+                    { if (it.openIdx in 0 until it.closeIdx) it.openIdx else it.closeIdx },
+                    { it.closeIdx }
+                )
+            )
+
+        if (bestClosed != null) {
+            anyTagMatched = true
+            val hasOpen = bestClosed.openIdx in 0 until bestClosed.closeIdx
+            if (hasOpen && bestClosed.openIdx > 0) {
+                val before = cleanChannelControlTail(remaining.substring(0, bestClosed.openIdx))
+                if (before.isNotEmpty()) mainParts += before
+            }
+            val thinkStart = if (hasOpen) bestClosed.openIdx + bestClosed.pair.openTag.length else 0
+            val body = remaining.substring(thinkStart, bestClosed.closeIdx).trim()
+            if (body.isNotEmpty()) {
+                thoughtParts += body
+            }
+            remaining = remaining.substring(bestClosed.closeIdx + bestClosed.pair.closeTag.length)
+            continue
+        }
+
+        val bestOpen = matches
+            .filter { it.openIdx >= 0 }
+            .minByOrNull { it.openIdx } ?: break
+
+        anyTagMatched = true
+        if (bestOpen.openIdx > 0) {
+            val before = cleanChannelControlTail(remaining.substring(0, bestOpen.openIdx))
+            if (before.isNotEmpty()) mainParts += before
+        }
+        val body = remaining.substring(bestOpen.openIdx + bestOpen.pair.openTag.length).trimStart()
+        if (body.isNotEmpty()) {
+            thoughtParts += body
+        }
+        remaining = ""
+        isInProgress = isCurrentlyStreaming
+        break
+    }
+
+    if (!anyTagMatched) {
+        val plain = if ("<turn|>" in content || "<end_of_turn>" in content) {
+            cleanChannelControlTail(content)
+        } else {
+            content
+        }
+        return AssistantSectionSplit("", "", plain)
+    }
+
+    val tailMain = cleanChannelControlTail(remaining)
+    if (tailMain.isNotEmpty()) {
+        mainParts += tailMain
+    }
+
+    val mergedThoughts = thoughtParts.joinToString("\n\n").trim()
+    val mergedMain = mainParts.joinToString("\n\n").trim()
+
+    if (mergedThoughts.isEmpty() && !isInProgress && mergedMain.isNotEmpty()) {
+        return AssistantSectionSplit(
+            headerTitle = "",
+            collapsibleBody = "",
+            mainBody = mergedMain,
+            isThinking = false,
+            isThinkingInProgress = false
+        )
+    }
+
+    val header = if (isInProgress) "Pensando..." else "Pensamento"
+    return AssistantSectionSplit(
+        headerTitle = header,
+        collapsibleBody = mergedThoughts,
+        mainBody = mergedMain,
+        isThinking = true,
+        isThinkingInProgress = isInProgress
+    )
 }
 
 @Composable

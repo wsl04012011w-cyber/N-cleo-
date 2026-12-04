@@ -109,6 +109,31 @@ internal fun estimateRamCeilingContext(
     return CONTEXT_SIZE_STEPS.lastOrNull { it <= limit } ?: 4096
 }
 
+private val THINKING_BLOCK_STRIP_REGEX = Regex(
+    "<think>[\\s\\S]*?</think>|<thought>[\\s\\S]*?</thought>|<\\|think\\|>[\\s\\S]*?<\\|/think\\|>|<\\|channel\\|?>(?:thought|thinking|reasoning)[\\s\\S]*?(?:<channel\\|>|<\\|channel\\|>)|<\\|channel\\|>analysis<\\|message\\|>[\\s\\S]*?(?:<\\|end\\|>|<\\|channel\\|>final<\\|message\\|>)",
+    RegexOption.IGNORE_CASE
+)
+
+internal fun stripThinkingAndChannelBlocks(text: String): String {
+    var cleaned = THINKING_BLOCK_STRIP_REGEX.replace(text, " ")
+    val closeTags = listOf("</think>", "<|/think|>", "</thought>", "<channel|>")
+    for (tag in closeTags) {
+        val idx = cleaned.lastIndexOf(tag)
+        if (idx >= 0) {
+            val after = cleaned.substring(idx + tag.length).trimStart()
+            if (after.isNotEmpty()) {
+                cleaned = after
+            }
+        }
+    }
+    return cleaned
+        .replace("<|start|>assistant<|channel|>final<|message|>", "")
+        .replace("<|channel|>final<|message|>", "")
+        .replace("<turn|>", "")
+        .replace("<end_of_turn>", "")
+        .trim()
+}
+
 internal fun compressHistoryDeterministically(
     olderMessages: List<MessageEntity>,
     maxChars: Int
@@ -122,8 +147,7 @@ internal fun compressHistoryDeterministically(
             MessageRole.ASSISTANT -> "Assistente"
             else -> "Nota"
         }
-        val clean = msg.content
-            .replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "")
+        val clean = stripThinkingAndChannelBlocks(msg.content)
             .replace(Regex("\\s+"), " ")
             .trim()
         if (clean.isBlank()) continue
@@ -1381,11 +1405,7 @@ class LlamaCppInferenceEngine(
     }
 
     private fun stripCompletedThinking(text: String): String {
-        val closeTag = "</think>"
-        val closeIdx = text.indexOf(closeTag)
-        if (closeIdx < 0) return text
-        val after = text.substring(closeIdx + closeTag.length).trimStart()
-        return after.ifEmpty { text }
+        return stripThinkingAndChannelBlocks(text).ifEmpty { text }
     }
 
     private fun loadAttachmentsContent(attachments: List<ChatAttachment>): List<LoadedTextAttachment> {
