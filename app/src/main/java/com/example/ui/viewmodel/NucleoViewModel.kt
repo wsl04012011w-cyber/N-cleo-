@@ -19,10 +19,12 @@ import com.example.engine.EngineState
 import com.example.engine.GenerationParameters
 import com.example.engine.PromptProcessingProgress
 import com.example.engine.ThinkingCapability
+import com.example.engine.clampStreamingUpdateIntervalMs
 import com.example.ui.theme.AppThemeMode
 import com.example.util.NucleoLogger
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -32,11 +34,15 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
 enum class AssistantFilter(val label: String) {
@@ -52,12 +58,20 @@ data class DraftNewChatConfig(
     val parameters: GenerationParameters = GenerationParameters()
 )
 
+data class StreamingMessageUiState(
+    val messageId: String,
+    val content: String,
+    val tokenCount: Int,
+    val durationMs: Long
+)
+
 class NucleoViewModel(
     private val repository: NucleoRepository
 ) : ViewModel() {
 
     private var activeGenerationJob: Job? = null
     private var preloadJob: Job? = null
+    private var preloadingSlotId: String? = null
     private var contextNoticeDismissJob: Job? = null
 
     private val _noModelPromptEvent = MutableSharedFlow<Unit>(extraBufferCapacity = 2)
@@ -108,6 +122,9 @@ class NucleoViewModel(
 
     private val _pendingEngineReload = MutableStateFlow(false)
     val pendingEngineReload: StateFlow<Boolean> = _pendingEngineReload.asStateFlow()
+
+    private val _streamingMessage = MutableStateFlow<StreamingMessageUiState?>(null)
+    val streamingMessage: StateFlow<StreamingMessageUiState?> = _streamingMessage.asStateFlow()
 
     val preferences: StateFlow<UserPreferences> = repository.preferencesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserPreferences())
@@ -216,8 +233,15 @@ class NucleoViewModel(
                 )
             )
             repository.getActiveModelSlot()?.let { activeSlot ->
+                preloadingSlotId = activeSlot.id
                 preloadJob = launch {
-                    repository.preloadModelSlot(activeSlot.id)
+                    try {
+                        repository.preloadModelSlot(activeSlot.id)
+                    } finally {
+                        if (preloadingSlotId == activeSlot.id) {
+                            preloadingSlotId = null
+                        }
+                    }
                 }
             }
         }
@@ -402,10 +426,14 @@ class NucleoViewModel(
             _contextAdaptationNotice.value = null
             _isGenerating.value = true
             _promptProgress.value = null
+            _streamingMessage.value = null
             var assistantMessageId: String? = null
+            val streamLock = Any()
             val accumulated = StringBuilder()
             var lastTokens = 0
             var lastElapsed = 0L
+            var dirty = false
+            var streamTickerJob: Job? = null
 
             try {
                 NucleoLogger.i(
@@ -441,6 +469,12 @@ class NucleoViewModel(
                     modelLabel = modelSlot.displayName
                 )
                 assistantMessageId = pending.id
+                _streamingMessage.value = StreamingMessageUiState(
+                    messageId = pending.id,
+                    content = "",
+                    tokenCount = 0,
+                    durationMs = 0L
+                )
 
                 val cap = thinkingCapability.value
                 val effectiveThinkingMode = if (cap.isSupported && _selectedThinkingMode.value in cap.supportedModes) {
@@ -451,9 +485,31 @@ class NucleoViewModel(
                     "off"
                 }
 
-                var lastDbFlushMs = 0L
-                var lastFlushedLen = 0
-                var lastFlushedTokens = 0
+                streamTickerJob = launch {
+                    while (isActive) {
+                        val intervalMs = clampStreamingUpdateIntervalMs(
+                            preferences.value.streamingUpdateIntervalMs
+                        )
+                        delay(intervalMs)
+                        val snapshot = synchronized(streamLock) {
+                            if (!dirty) {
+                                null
+                            } else {
+                                dirty = false
+                                StreamingMessageUiState(
+                                    messageId = pending.id,
+                                    content = accumulated.toString(),
+                                    tokenCount = lastTokens,
+                                    durationMs = lastElapsed
+                                )
+                            }
+                        }
+                        if (snapshot != null) {
+                            _streamingMessage.value = snapshot
+                        }
+                    }
+                }
+
                 repository.streamInference(
                     conversation = conversation,
                     userPrompt = effectivePrompt,
@@ -480,36 +536,42 @@ class NucleoViewModel(
                     if (_promptProgress.value != null) {
                         _promptProgress.value = null
                     }
-                    if (chunk.deltaText.isNotEmpty()) {
-                        accumulated.append(chunk.deltaText)
+                    val finishedSnapshot = synchronized(streamLock) {
+                        if (chunk.deltaText.isNotEmpty()) {
+                            accumulated.append(chunk.deltaText)
+                            dirty = true
+                        }
+                        if (chunk.tokensGenerated != lastTokens || chunk.elapsedMs != lastElapsed) {
+                            lastTokens = chunk.tokensGenerated
+                            lastElapsed = chunk.elapsedMs
+                            dirty = true
+                        }
+                        if (chunk.isFinished) {
+                            dirty = false
+                            StreamingMessageUiState(
+                                messageId = pending.id,
+                                content = accumulated.toString(),
+                                tokenCount = lastTokens,
+                                durationMs = lastElapsed
+                            )
+                        } else {
+                            null
+                        }
                     }
-                    lastTokens = chunk.tokensGenerated
-                    lastElapsed = chunk.elapsedMs
-
-                    val now = System.currentTimeMillis()
-                    val shouldFlush = chunk.isFinished ||
-                        (lastFlushedLen == 0 && accumulated.isNotEmpty()) ||
-                        (now - lastDbFlushMs >= 90L && (accumulated.length != lastFlushedLen || lastTokens != lastFlushedTokens))
-
-                    if (shouldFlush) {
-                        lastDbFlushMs = now
-                        lastFlushedLen = accumulated.length
-                        lastFlushedTokens = lastTokens
-                        repository.updateStreamingAssistantMessage(
-                            messageId = pending.id,
-                            content = accumulated.toString(),
-                            tokenCount = lastTokens,
-                            durationMs = lastElapsed
-                        )
+                    if (finishedSnapshot != null) {
+                        _streamingMessage.value = finishedSnapshot
                     }
                 }
             } catch (t: Throwable) {
                 if (t is kotlinx.coroutines.CancellationException) throw t
                 NucleoLogger.e("Chat", "Erro no fluxo de geração", t)
-                if (accumulated.isEmpty()) {
-                    accumulated.append("[Erro ao gerar resposta: ${t.message ?: "falha inesperada"}]")
+                synchronized(streamLock) {
+                    if (accumulated.isEmpty()) {
+                        accumulated.append("[Erro ao gerar resposta: ${t.message ?: "falha inesperada"}]")
+                    }
                 }
             } finally {
+                streamTickerJob?.cancel()
                 _promptProgress.value = null
                 val currentNotice = _contextAdaptationNotice.value
                 if (currentNotice != null) {
@@ -526,14 +588,37 @@ class NucleoViewModel(
                     }
                 }
                 val id = assistantMessageId
-                if (id != null && accumulated.isNotEmpty()) {
-                    repository.updateStreamingAssistantMessage(
-                        messageId = id,
-                        content = accumulated.toString(),
-                        tokenCount = lastTokens,
-                        durationMs = lastElapsed
-                    )
+                val finalState = synchronized(streamLock) {
+                    if (id != null && accumulated.isNotEmpty()) {
+                        StreamingMessageUiState(
+                            messageId = id,
+                            content = accumulated.toString(),
+                            tokenCount = lastTokens,
+                            durationMs = lastElapsed
+                        )
+                    } else {
+                        null
+                    }
                 }
+                if (id != null && finalState != null) {
+                    _streamingMessage.value = finalState
+                    withContext(NonCancellable) {
+                        repository.updateStreamingAssistantMessage(
+                            messageId = id,
+                            content = finalState.content,
+                            tokenCount = finalState.tokenCount,
+                            durationMs = finalState.durationMs
+                        )
+                        withTimeoutOrNull(250L) {
+                            activeMessages.first { list ->
+                                list.any { msg ->
+                                    msg.id == id && msg.content.length >= finalState.content.length
+                                }
+                            }
+                        }
+                    }
+                }
+                _streamingMessage.value = null
                 _isGenerating.value = false
             }
         }
@@ -631,13 +716,36 @@ class NucleoViewModel(
     }
 
     fun selectModelSlot(slotId: String, preload: Boolean = true) {
-        preloadJob?.cancel()
-        repository.cancelModelPreload()
+        val currentActiveId = activeModelSlot.value?.id
+        if (currentActiveId == slotId && preload) {
+            if (preloadJob?.isActive == true && preloadingSlotId == slotId) {
+                return
+            }
+            if (repository.hasLoadedModel()) {
+                preloadJob = viewModelScope.launch {
+                    repository.preloadModelSlot(slotId)
+                }
+                return
+            }
+        }
+        if (preloadingSlotId != slotId) {
+            preloadJob?.cancel()
+            repository.cancelModelPreload()
+        } else if (preloadJob?.isActive == true) {
+            return
+        }
         _pendingEngineReload.value = false
+        preloadingSlotId = if (preload) slotId else null
         preloadJob = viewModelScope.launch {
-            repository.selectModelSlot(slotId)
-            if (preload) {
-                repository.preloadModelSlot(slotId)
+            try {
+                repository.selectModelSlot(slotId)
+                if (preload) {
+                    repository.preloadModelSlot(slotId)
+                }
+            } finally {
+                if (preloadingSlotId == slotId) {
+                    preloadingSlotId = null
+                }
             }
         }
     }
@@ -723,6 +831,12 @@ class NucleoViewModel(
 
     fun setDefaultMaxTokens(maxTokens: Int) {
         viewModelScope.launch { repository.setDefaultMaxTokens(maxTokens) }
+    }
+
+    fun setStreamingUpdateIntervalMs(intervalMs: Long) {
+        viewModelScope.launch {
+            repository.setStreamingUpdateIntervalMs(clampStreamingUpdateIntervalMs(intervalMs))
+        }
     }
 
     fun setEngineRuntimeSettings(

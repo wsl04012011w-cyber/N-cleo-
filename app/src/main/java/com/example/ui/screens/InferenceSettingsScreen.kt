@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -10,17 +11,23 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -42,15 +49,18 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -60,15 +70,21 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.engine.CONTEXT_SIZE_STEPS
+import com.example.engine.DEFAULT_STREAMING_UPDATE_INTERVAL_MS
 import com.example.engine.FlashAttentionMode
 import com.example.engine.GenerationParameters
 import com.example.engine.KvCacheType
+import com.example.engine.STREAMING_INTERVAL_STEPS_MS
+import com.example.engine.clampStreamingUpdateIntervalMs
 import com.example.engine.formatContextTokensLabel
+import com.example.engine.formatStreamingIntervalLabel
 import com.example.ui.components.NucleoIcons
 import com.example.ui.viewmodel.NucleoViewModel
+import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.roundToInt
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun InferenceSettingsScreen(
     viewModel: NucleoViewModel,
@@ -121,13 +137,26 @@ fun InferenceSettingsScreen(
     var useMlock by remember(preferences.useMlock) {
         mutableStateOf(preferences.useMlock)
     }
+    var streamingIntervalMs by remember(preferences.streamingUpdateIntervalMs) {
+        mutableLongStateOf(clampStreamingUpdateIntervalMs(preferences.streamingUpdateIntervalMs))
+    }
+
+    val promptBringIntoView = remember { BringIntoViewRequester() }
+    var isPromptFocused by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isPromptFocused, promptText.length) {
+        if (isPromptFocused) {
+            delay(180L)
+            promptBringIntoView.bringIntoView()
+        }
+    }
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding()
-            .navigationBarsPadding(),
+            .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Column(modifier = Modifier.widthIn(max = 720.dp)) {
@@ -285,12 +314,33 @@ fun InferenceSettingsScreen(
                     }
                 )
 
+                val streamStepIdx = STREAMING_INTERVAL_STEPS_MS.indices
+                    .minByOrNull { kotlin.math.abs(STREAMING_INTERVAL_STEPS_MS[it] - streamingIntervalMs) }
+                    ?: STREAMING_INTERVAL_STEPS_MS.indexOf(DEFAULT_STREAMING_UPDATE_INTERVAL_MS).coerceAtLeast(0)
+                AtomicParameterCard(
+                    title = "Taxa de atualização do streaming",
+                    valueDisplay = formatStreamingIntervalLabel(streamingIntervalMs),
+                    minLabel = "100 ms",
+                    maxLabel = "10 s",
+                    value = streamStepIdx.toFloat(),
+                    range = 0f..(STREAMING_INTERVAL_STEPS_MS.lastIndex).toFloat(),
+                    tickCount = STREAMING_INTERVAL_STEPS_MS.size,
+                    description = "Controla de quanto em quanto tempo novas palavras são desenhadas na tela durante a geração (padrão 1 s). Intervalos maiores reduzem uso de CPU.",
+                    onValueChange = { rawIdx ->
+                        val idx = rawIdx.roundToInt().coerceIn(0, STREAMING_INTERVAL_STEPS_MS.lastIndex)
+                        streamingIntervalMs = STREAMING_INTERVAL_STEPS_MS[idx]
+                    },
+                    cardModifier = Modifier.testTag("streaming_interval_card")
+                )
+
                 // Card de Prompt de Sistema ativo
                 Surface(
                     shape = RoundedCornerShape(20.dp),
                     color = MaterialTheme.colorScheme.surface,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .bringIntoViewRequester(promptBringIntoView)
                 ) {
                     Column(modifier = Modifier.padding(18.dp)) {
                         Text(
@@ -307,6 +357,9 @@ fun InferenceSettingsScreen(
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .onFocusChanged { focusState ->
+                                    isPromptFocused = focusState.isFocused
+                                }
                                 .testTag("sheet_system_prompt_input")
                         )
                     }
@@ -331,6 +384,7 @@ fun InferenceSettingsScreen(
                             pinBigCoresAffinity = true
                             useExtraBufts = true
                             useMlock = false
+                            streamingIntervalMs = DEFAULT_STREAMING_UPDATE_INTERVAL_MS
                             viewModel.restoreAssistantDefaults { restoredPrompt, restoredParams ->
                                 promptText = restoredPrompt
                                 temperature = restoredParams.temperature
@@ -352,6 +406,7 @@ fun InferenceSettingsScreen(
                     Button(
                         onClick = {
                             viewModel.setDefaultMaxTokens(maxTokens)
+                            viewModel.setStreamingUpdateIntervalMs(streamingIntervalMs)
                             viewModel.setEngineRuntimeSettings(
                                 kvCacheTypeK = kvTypeK,
                                 kvCacheTypeV = kvTypeV,
@@ -926,13 +981,14 @@ private fun AtomicParameterCard(
     range: ClosedFloatingPointRange<Float>,
     tickCount: Int,
     description: String,
-    onValueChange: (Float) -> Unit
+    onValueChange: (Float) -> Unit,
+    cardModifier: Modifier = Modifier
 ) {
     Surface(
         shape = RoundedCornerShape(20.dp),
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.fillMaxWidth()
+        modifier = cardModifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(18.dp)) {
             Row(

@@ -2,13 +2,20 @@ package com.example
 
 import com.example.data.local.MessageEntity
 import com.example.data.local.MessageRole
+import com.example.data.repository.detectVisionSupportHint
 import com.example.engine.CONTEXT_SIZE_STEPS
+import com.example.engine.DEFAULT_STREAMING_UPDATE_INTERVAL_MS
 import com.example.engine.EngineRuntimeConfig
 import com.example.engine.FlashAttentionMode
 import com.example.engine.KvCacheType
+import com.example.engine.MAX_STREAMING_UPDATE_INTERVAL_MS
+import com.example.engine.MIN_STREAMING_UPDATE_INTERVAL_MS
+import com.example.engine.STREAMING_INTERVAL_STEPS_MS
+import com.example.engine.clampStreamingUpdateIntervalMs
 import com.example.engine.compressHistoryDeterministically
 import com.example.engine.estimateRamCeilingContext
 import com.example.engine.formatContextTokensLabel
+import com.example.engine.formatStreamingIntervalLabel
 import com.example.engine.splitTextIntoChunks
 import com.example.ui.components.MarkdownBlock
 import com.example.ui.components.parseMarkdownBlocks
@@ -148,5 +155,31 @@ class ExampleUnitTest {
     assertTrue(compressed.contains("Assistente:"))
     assertFalse(compressed.contains("raciocínio interno longo"))
     assertTrue(compressed.length <= 400)
+  }
+
+  @Test
+  fun streamingUpdateInterval_clampsAndFormatsExpectedRange() {
+    assertEquals(100L, MIN_STREAMING_UPDATE_INTERVAL_MS)
+    assertEquals(10_000L, MAX_STREAMING_UPDATE_INTERVAL_MS)
+    assertEquals(1000L, DEFAULT_STREAMING_UPDATE_INTERVAL_MS)
+    assertEquals(100L, STREAMING_INTERVAL_STEPS_MS.first())
+    assertEquals(10_000L, STREAMING_INTERVAL_STEPS_MS.last())
+    assertEquals(100L, clampStreamingUpdateIntervalMs(10L))
+    assertEquals(10_000L, clampStreamingUpdateIntervalMs(30_000L))
+    assertEquals("100 ms", formatStreamingIntervalLabel(100L))
+    assertEquals("1 s", formatStreamingIntervalLabel(1000L))
+    assertEquals("1.5 s", formatStreamingIntervalLabel(1500L))
+    assertEquals("10 s", formatStreamingIntervalLabel(10_000L))
+  }
+
+  @Test
+  fun detectVisionSupportHint_recognizesOmniVlAndIntegratedModels() {
+    assertTrue(detectVisionSupportHint("Qwen2.5-Omni-3B-Q4_K_M"))
+    assertTrue(detectVisionSupportHint("Model-Omini-2B-Q8_0"))
+    assertTrue(detectVisionSupportHint("Qwen3-VL-2B-Instruct-Q4_K_M"))
+    assertTrue(detectVisionSupportHint("MiniCPM-V-2_6-Q4_K_M"))
+    assertTrue(detectVisionSupportHint("gemma-3n-E2B-it-Q4_K_M"))
+    assertFalse(detectVisionSupportHint("gemma-3-1b-it-Q4_K_M"))
+    assertFalse(detectVisionSupportHint("Llama-3.2-3B-Instruct-Q4_K_M"))
   }
 }

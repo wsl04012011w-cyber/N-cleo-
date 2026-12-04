@@ -26,7 +26,7 @@ object NucleoLogger {
     private const val TAG = "NucleoChat"
     private const val SUBFOLDER_NAME = "NucleoChat"
 
-    private val ioExecutor = Executors.newSingleThreadExecutor { runnable ->
+    private val ioExecutor = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "NucleoLogger-IO").apply { isDaemon = true }
     }
 
@@ -55,8 +55,11 @@ object NucleoLogger {
     @Volatile
     private var initialized = false
 
+    private val pendingInternalBuffer = StringBuilder()
     private val pendingPublicBuffer = StringBuilder()
     private val bufferLock = Any()
+    private val flushScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+    private const val COALESCE_FLUSH_MS = 450L
 
     fun init(context: Context) {
         if (initialized) return
@@ -78,7 +81,7 @@ object NucleoLogger {
 
         ioExecutor.execute {
             ensurePublicDownloadsTarget()
-            flushPendingToPublic()
+            flushAllPending()
         }
     }
 
@@ -115,7 +118,7 @@ object NucleoLogger {
         } else {
             message
         }
-        enqueue("ERROR", tag, full)
+        enqueue("ERROR", tag, full, immediate = true)
     }
 
     fun native(line: String) {
@@ -127,32 +130,64 @@ object NucleoLogger {
 
     fun flushNowBlocking(timeoutMs: Long = 1200L) {
         val future = ioExecutor.submit {
+            flushScheduled.set(false)
             ensurePublicDownloadsTarget()
-            flushPendingToPublic()
+            flushAllPending()
         }
         runCatching {
             future.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
         }
     }
 
-    private fun enqueue(level: String, tag: String, message: String) {
+    private fun enqueue(level: String, tag: String, message: String, immediate: Boolean = false) {
         val ts = timestampFormat.get()?.format(Date()) ?: "--:--:--"
         val line = "[$ts] [$level] [$tag] $message\n"
 
+        val shouldFlushNow: Boolean
         synchronized(bufferLock) {
+            pendingInternalBuffer.append(line)
             pendingPublicBuffer.append(line)
+            shouldFlushNow = immediate || pendingInternalBuffer.length >= 8192
         }
 
-        ioExecutor.execute {
-            runCatching {
-                internalLogFile?.let { file ->
-                    FileOutputStream(file, true).use { fos ->
-                        fos.write(line.toByteArray(Charsets.UTF_8))
-                    }
+        if (shouldFlushNow) {
+            if (flushScheduled.compareAndSet(false, true) || immediate) {
+                ioExecutor.execute {
+                    flushScheduled.set(false)
+                    flushAllPending()
                 }
             }
-            ensurePublicDownloadsTarget()
-            flushPendingToPublic()
+        } else if (flushScheduled.compareAndSet(false, true)) {
+            ioExecutor.schedule(
+                {
+                    flushScheduled.set(false)
+                    flushAllPending()
+                },
+                COALESCE_FLUSH_MS,
+                java.util.concurrent.TimeUnit.MILLISECONDS
+            )
+        }
+    }
+
+    private fun flushAllPending() {
+        flushPendingToInternal()
+        ensurePublicDownloadsTarget()
+        flushPendingToPublic()
+    }
+
+    private fun flushPendingToInternal() {
+        val chunk: String
+        synchronized(bufferLock) {
+            if (pendingInternalBuffer.isEmpty()) return
+            chunk = pendingInternalBuffer.toString()
+            pendingInternalBuffer.setLength(0)
+        }
+        runCatching {
+            internalLogFile?.let { file ->
+                FileOutputStream(file, true).use { fos ->
+                    fos.write(chunk.toByteArray(Charsets.UTF_8))
+                }
+            }
         }
     }
 

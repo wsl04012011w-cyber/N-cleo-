@@ -18,6 +18,7 @@ import com.example.util.NucleoLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ProducerScope
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.coroutineScope
@@ -27,6 +28,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -181,6 +183,9 @@ class LlamaCppInferenceEngine(
     private var lastLoadedMmprojPath: String = ""
 
     @Volatile
+    private var lastLoadedMmprojStamp: String = ""
+
+    @Volatile
     private var lastLoadedCtx: Int = 0
 
     @Volatile
@@ -235,6 +240,12 @@ class LlamaCppInferenceEngine(
         return if (file.exists() && file.length() > 16L) file.absolutePath else ""
     }
 
+    private fun resolveMmprojStamp(mmprojPath: String): String {
+        if (mmprojPath.isBlank()) return ""
+        val file = File(mmprojPath)
+        return if (file.exists()) "${file.absolutePath}:${file.length()}:${file.lastModified()}" else ""
+    }
+
     private fun refreshCapabilitiesFromNative() {
         val modes = runCatching { LlamaCppNativeBridge.nativeGetThinkingModes().toList() }
             .getOrDefault(emptyList())
@@ -270,10 +281,12 @@ class LlamaCppInferenceEngine(
         }
 
         val mmprojPath = resolveMmprojPath(modelSlot)
+        val mmprojStamp = resolveMmprojStamp(mmprojPath)
         val ctxSize = computeInitialTargetContext(modelFile, runtimeConfig)
         if (
             lastLoadedPath == modelFile.absolutePath &&
             lastLoadedMmprojPath == mmprojPath &&
+            lastLoadedMmprojStamp == mmprojStamp &&
             lastLoadedCtx == ctxSize &&
             lastLoadedKvK == runtimeConfig.kvCacheTypeK &&
             lastLoadedKvV == runtimeConfig.kvCacheTypeV &&
@@ -324,6 +337,7 @@ class LlamaCppInferenceEngine(
                                 .takeIf { it > 0 } ?: ctxSize
                             lastLoadedPath = modelFile.absolutePath
                             lastLoadedMmprojPath = mmprojPath
+                            lastLoadedMmprojStamp = mmprojStamp
                             lastLoadedCtx = actualCtx
                             lastLoadedKvK = runtimeConfig.kvCacheTypeK
                             lastLoadedKvV = runtimeConfig.kvCacheTypeV
@@ -375,6 +389,7 @@ class LlamaCppInferenceEngine(
     private fun resetLoadedState() {
         lastLoadedPath = null
         lastLoadedMmprojPath = ""
+        lastLoadedMmprojStamp = ""
         lastLoadedCtx = 0
         lastLoadedKvK = KvCacheType.F16.id
         lastLoadedKvV = KvCacheType.F16.id
@@ -494,23 +509,7 @@ class LlamaCppInferenceEngine(
                 val loadedAttachments = loadAttachmentsContent(request.attachments)
                 val imageAttachments = request.attachments.filter { it.isImage }
                 val mmprojPath = resolveMmprojPath(request.modelSlot)
-
-                if (imageAttachments.isNotEmpty() && mmprojPath.isBlank()) {
-                    NucleoLogger.w("Inference", "Imagem enviada sem mmproj configurado para ${request.modelSlot.displayName}")
-                    _status.value = EngineState.READY
-                    trySend(
-                        GenerationChunk(
-                            deltaText = "Este modelo precisa do projetor multimodal (**mmproj**) para interpretar imagens.\n\n" +
-                                "Acesse **Modelos** → **${request.modelSlot.displayName}** e toque em **Baixar mmproj** ou **Anexar mmproj (.gguf)**.",
-                            isFinished = true,
-                            tokensGenerated = 0,
-                            elapsedMs = System.currentTimeMillis() - startedAt
-                        )
-                    )
-                    finishedNormally = true
-                    close()
-                    return@launch
-                }
+                val mmprojStamp = resolveMmprojStamp(mmprojPath)
 
                 val decodedImages = if (imageAttachments.isNotEmpty()) {
                     imageAttachments.mapNotNull { att ->
@@ -541,6 +540,7 @@ class LlamaCppInferenceEngine(
                 val alreadyLoaded = (
                     lastLoadedPath == modelFile.absolutePath &&
                         lastLoadedMmprojPath == mmprojPath &&
+                        lastLoadedMmprojStamp == mmprojStamp &&
                         lastLoadedCtx == initialCtx &&
                         lastLoadedKvK == rc.kvCacheTypeK &&
                         lastLoadedKvV == rc.kvCacheTypeV &&
@@ -591,6 +591,7 @@ class LlamaCppInferenceEngine(
                     .takeIf { it > 0 } ?: initialCtx
                 lastLoadedPath = modelFile.absolutePath
                 lastLoadedMmprojPath = mmprojPath
+                lastLoadedMmprojStamp = mmprojStamp
                 lastLoadedCtx = actualCtx
                 lastLoadedKvK = rc.kvCacheTypeK
                 lastLoadedKvV = rc.kvCacheTypeV
@@ -602,10 +603,20 @@ class LlamaCppInferenceEngine(
                 refreshCapabilitiesFromNative()
 
                 if (decodedImages.isNotEmpty() && !_visionReady.value) {
+                    NucleoLogger.w(
+                        "Inference",
+                        "Imagem enviada sem visão ativa em ${request.modelSlot.displayName} (mmproj=${mmprojPath.isNotBlank()})"
+                    )
                     _status.value = EngineState.READY
+                    val visionErrorMsg = if (mmprojPath.isBlank()) {
+                        "Este GGUF não possui projetor de visão integrado e nenhum **mmproj** foi configurado.\n\n" +
+                            "Acesse **Modelos** → **${request.modelSlot.displayName}** e toque em **Baixar mmproj** ou **Anexar .gguf**."
+                    } else {
+                        "O projetor **mmproj** selecionado não pôde ser inicializado com `${modelFile.name}`. Verifique se o arquivo `mmproj` corresponde exatamente à família e versão do modelo."
+                    }
                     trySend(
                         GenerationChunk(
-                            deltaText = "O projetor **mmproj** selecionado não pôde ser inicializado com `${modelFile.name}`. Verifique se o arquivo `mmproj` corresponde exatamente à família e versão do modelo.",
+                            deltaText = visionErrorMsg,
                             isFinished = true,
                             tokensGenerated = 0,
                             elapsedMs = System.currentTimeMillis() - startedAt
@@ -814,6 +825,8 @@ class LlamaCppInferenceEngine(
                     label = "resposta final"
                 )
 
+                var prefillLastEmitMs = 0L
+
                 val callback = object : LlamaCppNativeBridge.TokenCallback {
                     override fun onPrefillProgress(processedTokens: Int, totalTokens: Int) {
                         val nowMs = System.currentTimeMillis()
@@ -827,6 +840,11 @@ class LlamaCppInferenceEngine(
                             prefillTotalTokensMax = totalTokens
                         }
                         lastActivityAt.set(nowMs)
+                        val isEdge = processedTokens == 0 || (totalTokens > 0 && processedTokens >= totalTokens)
+                        if (!isEdge && nowMs - prefillLastEmitMs < 180L) {
+                            return
+                        }
+                        prefillLastEmitMs = nowMs
                         trySend(
                             GenerationChunk(
                                 deltaText = "",
@@ -1033,7 +1051,7 @@ class LlamaCppInferenceEngine(
             job.cancel()
             LlamaCppNativeBridge.drainLogsToLogger()
         }
-    }
+    }.buffer(Channel.UNLIMITED)
 
     private fun computeSinglePassCharBudget(ctxSize: Int): Int {
         val reserveTokens = minOf(ctxSize / 4, 2048).coerceAtLeast(512)
@@ -1402,7 +1420,7 @@ class LlamaCppInferenceEngine(
     private fun decodeAttachmentToRgb(
         uriString: String,
         displayName: String,
-        maxEdge: Int = 768
+        maxEdge: Int = 512
     ): DecodedRgbImage? {
         return try {
             val uri = Uri.parse(uriString)

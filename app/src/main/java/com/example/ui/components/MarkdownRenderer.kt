@@ -87,11 +87,14 @@ fun MarkdownFormattedText(
                         2 -> MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
                         else -> MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
                     }
-                    Text(
-                        text = buildInlineMarkdown(
+                    val renderedHeading = remember(block.text, cursorSuffix, colorScheme) {
+                        buildInlineMarkdown(
                             text = block.text + cursorSuffix,
                             colorScheme = colorScheme
-                        ),
+                        )
+                    }
+                    Text(
+                        text = renderedHeading,
                         style = headingStyle,
                         color = textColor,
                         modifier = Modifier.padding(top = if (index == 0) 0.dp else 4.dp)
@@ -99,11 +102,14 @@ fun MarkdownFormattedText(
                 }
 
                 is MarkdownBlock.Paragraph -> {
-                    Text(
-                        text = buildInlineMarkdown(
+                    val renderedParagraph = remember(block.text, cursorSuffix, colorScheme) {
+                        buildInlineMarkdown(
                             text = block.text + cursorSuffix,
                             colorScheme = colorScheme
-                        ),
+                        )
+                    }
+                    Text(
+                        text = renderedParagraph,
                         style = baseStyle,
                         color = textColor
                     )
@@ -146,11 +152,14 @@ fun MarkdownFormattedText(
                                 .background(colorScheme.primary.copy(alpha = 0.75f))
                         )
                         Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = buildInlineMarkdown(
+                        val renderedQuote = remember(block.text, cursorSuffix, colorScheme) {
+                            buildInlineMarkdown(
                                 text = block.text + cursorSuffix,
                                 colorScheme = colorScheme
-                            ),
+                            )
+                        }
+                        Text(
+                            text = renderedQuote,
                             style = baseStyle.copy(fontStyle = FontStyle.Italic),
                             color = colorScheme.onSurfaceVariant
                         )
@@ -159,6 +168,12 @@ fun MarkdownFormattedText(
 
                 is MarkdownBlock.ListItem -> {
                     val startPad = (block.indentLevel.coerceIn(0, 3) * 14).dp
+                    val renderedItem = remember(block.text, cursorSuffix, colorScheme) {
+                        buildInlineMarkdown(
+                            text = block.text + cursorSuffix,
+                            colorScheme = colorScheme
+                        )
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -173,10 +188,7 @@ fun MarkdownFormattedText(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = buildInlineMarkdown(
-                                text = block.text + cursorSuffix,
-                                colorScheme = colorScheme
-                            ),
+                            text = renderedItem,
                             style = baseStyle,
                             color = textColor,
                             modifier = Modifier.weight(1f)
@@ -320,6 +332,9 @@ private fun MarkdownTableCard(
                 ) {
                     for (col in 0 until columnCount) {
                         val cellText = headers.getOrNull(col).orEmpty()
+                        val renderedHeader = remember(cellText, colorScheme) {
+                            buildInlineMarkdown(cellText, colorScheme)
+                        }
                         Box(
                             modifier = Modifier
                                 .width(columnWidths[col])
@@ -327,7 +342,7 @@ private fun MarkdownTableCard(
                                 .padding(horizontal = 12.dp, vertical = 9.dp)
                         ) {
                             Text(
-                                text = buildInlineMarkdown(cellText, colorScheme),
+                                text = renderedHeader,
                                 style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                                 color = colorScheme.onSurface
                             )
@@ -350,6 +365,9 @@ private fun MarkdownTableCard(
                     ) {
                         for (col in 0 until columnCount) {
                             val cellText = row.getOrNull(col).orEmpty()
+                            val renderedCell = remember(cellText, colorScheme) {
+                                buildInlineMarkdown(cellText, colorScheme)
+                            }
                             Box(
                                 modifier = Modifier
                                     .width(columnWidths[col])
@@ -357,7 +375,7 @@ private fun MarkdownTableCard(
                                     .padding(horizontal = 12.dp, vertical = 8.dp)
                             ) {
                                 Text(
-                                    text = buildInlineMarkdown(cellText, colorScheme),
+                                    text = renderedCell,
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = colorScheme.onSurface
                                 )

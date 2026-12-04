@@ -350,6 +350,8 @@ fun QuickPlusActionsSheet(
     activeModelName: String,
     activeModelSupportsVision: Boolean,
     activeModelVisionReady: Boolean,
+    hasExternalMmproj: Boolean = false,
+    isModelInitializing: Boolean = false,
     onPickFile: () -> Unit,
     onPickImage: () -> Unit,
     onConfigureVision: () -> Unit,
@@ -483,9 +485,16 @@ fun QuickPlusActionsSheet(
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
                             text = when {
-                                activeModelVisionReady -> "Visão pronta em $activeModelName (mmproj carregado)"
-                                activeModelSupportsVision -> "Requer projetor mmproj — toque para configurar"
-                                else -> "Indisponível: $activeModelName sem projetor de visão"
+                                activeModelVisionReady && hasExternalMmproj ->
+                                    "Visão pronta em $activeModelName (mmproj carregado)"
+                                activeModelVisionReady ->
+                                    "Visão integrada pronta em $activeModelName"
+                                isModelInitializing ->
+                                    "Carregando modelo e projetor de visão..."
+                                activeModelSupportsVision ->
+                                    "Sem visão integrada — toque para anexar mmproj"
+                                else ->
+                                    "Indisponível: $activeModelName sem projetor de visão"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,

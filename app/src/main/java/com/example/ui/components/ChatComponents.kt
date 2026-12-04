@@ -480,16 +480,6 @@ fun AtomicMessageItem(
     promptProgress: PromptProcessingProgress? = null
 ) {
     val isUser = message.role == MessageRole.USER
-    val infiniteTransition = rememberInfiniteTransition(label = "stream_cursor")
-    val cursorAlpha by infiniteTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = 0.2f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 520),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "cursor_alpha"
-    )
 
     if (isUser) {
         Row(
@@ -632,7 +622,7 @@ fun AtomicMessageItem(
                             val thinkingText = buildString {
                                 append(split.collapsibleBody)
                                 if (showCursorInThinking) {
-                                    append(if (cursorAlpha > 0.5f) " ▌" else " ")
+                                    append(" ▌")
                                 }
                             }
                             Text(
@@ -693,11 +683,7 @@ fun AtomicMessageItem(
             } else if (split.mainBody.isNotBlank()) {
                 MarkdownFormattedText(
                     markdown = split.mainBody,
-                    appendCursor = if (isCurrentlyStreaming) {
-                        if (cursorAlpha > 0.5f) " ▌" else " "
-                    } else {
-                        ""
-                    },
+                    appendCursor = if (isCurrentlyStreaming) " ▌" else "",
                     baseStyle = MaterialTheme.typography.bodyLarge,
                     textColor = MaterialTheme.colorScheme.onBackground
                 )

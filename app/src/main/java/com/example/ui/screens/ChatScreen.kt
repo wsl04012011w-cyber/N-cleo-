@@ -92,6 +92,7 @@ fun ChatScreen(
     val visionReady by viewModel.visionReady.collectAsStateWithLifecycle()
     val contextAdaptationNotice by viewModel.contextAdaptationNotice.collectAsStateWithLifecycle()
     val pendingEngineReload by viewModel.pendingEngineReload.collectAsStateWithLifecycle()
+    val streamingMessage by viewModel.streamingMessage.collectAsStateWithLifecycle()
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
 
     var showModelSheet by remember { mutableStateOf(false) }
@@ -150,6 +151,7 @@ fun ChatScreen(
 
     LaunchedEffect(
         messages.lastOrNull()?.content?.length,
+        streamingMessage?.content?.length,
         promptProgress?.processedTokens,
         isGenerating
     ) {
@@ -219,8 +221,18 @@ fun ChatScreen(
                                 key = { _, msg -> msg.id }
                             ) { index, message ->
                                 val isStreamingThis = isGenerating && index == messages.lastIndex
+                                val streamOverride = streamingMessage?.takeIf { it.messageId == message.id }
+                                val displayMessage = if (streamOverride != null) {
+                                    message.copy(
+                                        content = streamOverride.content,
+                                        tokenCountEstimate = streamOverride.tokenCount,
+                                        durationMs = streamOverride.durationMs
+                                    )
+                                } else {
+                                    message
+                                }
                                 AtomicMessageItem(
-                                    message = message,
+                                    message = displayMessage,
                                     isCurrentlyStreaming = isStreamingThis,
                                     showTelemetry = preferences.showTokenTelemetry,
                                     engineStatus = engineStatus,
@@ -360,9 +372,8 @@ fun ChatScreen(
     }
 
     if (showPlusSheet) {
-        val hasMmprojConfigured = readyModel != null &&
-            !readyModel.mmprojFilePath.isNullOrBlank() &&
-            visionReady
+        val activeModelVisionReady = readyModel != null && visionReady
+        val hasExternalMmproj = !readyModel?.mmprojFilePath.isNullOrBlank()
         val canConfigureVision = readyModel != null && (
             readyModel.supportsVision ||
                 readyModel.mmprojUrl.isNotBlank() ||
@@ -372,7 +383,9 @@ fun ChatScreen(
         QuickPlusActionsSheet(
             activeModelName = readyModel?.displayName ?: "Nenhum modelo",
             activeModelSupportsVision = canConfigureVision,
-            activeModelVisionReady = hasMmprojConfigured,
+            activeModelVisionReady = activeModelVisionReady,
+            hasExternalMmproj = hasExternalMmproj,
+            isModelInitializing = engineStatus == EngineState.INITIALIZING,
             onPickFile = {
                 filePickerLauncher.launch(arrayOf("*/*"))
             },

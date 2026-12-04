@@ -31,6 +31,17 @@ import kotlinx.coroutines.sync.withLock
 import java.util.Locale
 import java.util.UUID
 
+internal fun detectVisionSupportHint(hint: String): Boolean {
+    val clean = hint.trim()
+    if (clean.isEmpty()) return false
+    return VISION_HINT_REGEX.containsMatchIn(clean)
+}
+
+private val VISION_HINT_REGEX = Regex(
+    "(^|[^a-z0-9])(vision|vl|vlm|omni|omini|llava|minicpm|smolvlm|internvl|molmo|pixtral|paligemma|gemma[-_]?3n|qwen[-_.]?3\\.5|qwen[-_.]?2\\.?5[-_.]?vl|qwen[-_.]?3[-_.]?vl|multimodal|janus)([^a-z0-9]|$)",
+    RegexOption.IGNORE_CASE
+)
+
 class NucleoRepository(
     private val database: NucleoDatabase,
     private val preferencesDataStore: UserPreferencesDataStore,
@@ -171,6 +182,8 @@ class NucleoRepository(
             modelSlotDao.markActive(slot.id)
             if (slot.mmprojUrl.isNotBlank() && slot.mmprojFilePath.isNullOrBlank()) {
                 downloadMmproj(slot.id, slot.mmprojUrl)
+            } else {
+                preloadModelSlot(slot.id)
             }
         }
     }
@@ -268,10 +281,7 @@ class NucleoRepository(
             downloadUrl = "",
             repoSlug = "Importado do aparelho • $cleanFile",
             isInstalled = false,
-            supportsVision = baseName.contains("vision", true) ||
-                baseName.contains("vl", true) ||
-                baseName.contains("llava", true) ||
-                baseName.contains("qwen3.5", true),
+            supportsVision = detectVisionSupportHint(baseName),
             contextLength = 8192,
             estimatedRamGb = if (sizeBytes > 0L) ((sizeBytes / (1024f * 1024f * 1024f)) * 1.25f).coerceAtLeast(0.5f) else 2.0f,
             description = "Modelo GGUF importado diretamente do armazenamento do dispositivo.",
@@ -293,6 +303,7 @@ class NucleoRepository(
                 )
                 modelSlotDao.clearActive()
                 modelSlotDao.markActive(id)
+                preloadModelSlot(id)
             },
             onError = { errorMsg ->
                 modelSlotDao.deleteById(id)
@@ -340,10 +351,7 @@ class NucleoRepository(
             downloadUrl = cleanUrl,
             repoSlug = slug,
             isInstalled = false,
-            supportsVision = displayName.contains("vision", true) ||
-                cleanUrl.contains("vl", true) ||
-                cleanUrl.contains("llava", true) ||
-                cleanUrl.contains("qwen3.5", true),
+            supportsVision = detectVisionSupportHint("$displayName $cleanUrl"),
             contextLength = 8192,
             estimatedRamGb = 2.0f,
             description = "Modelo GGUF adicionado manualmente para download direto no aparelho.",
@@ -573,6 +581,9 @@ class NucleoRepository(
 
     suspend fun setDefaultMaxTokens(maxTokens: Int) =
         preferencesDataStore.setDefaultMaxTokens(maxTokens)
+
+    suspend fun setStreamingUpdateIntervalMs(intervalMs: Long) =
+        preferencesDataStore.setStreamingUpdateIntervalMs(intervalMs)
 
     suspend fun setEngineRuntimeSettings(
         kvCacheTypeK: String,

@@ -4,8 +4,11 @@ import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.engine.DEFAULT_STREAMING_UPDATE_INTERVAL_MS
+import com.example.engine.clampStreamingUpdateIntervalMs
 import com.example.ui.theme.AppThemeMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -24,7 +27,8 @@ data class UserPreferences(
     val threadCountOverride: Int = 0,
     val pinBigCoresAffinity: Boolean = true,
     val useExtraBufts: Boolean = true,
-    val useMlock: Boolean = false
+    val useMlock: Boolean = false,
+    val streamingUpdateIntervalMs: Long = DEFAULT_STREAMING_UPDATE_INTERVAL_MS
 )
 
 class UserPreferencesDataStore(private val context: Context) {
@@ -42,6 +46,7 @@ class UserPreferencesDataStore(private val context: Context) {
         val PIN_BIG_CORES_AFFINITY = booleanPreferencesKey("pin_big_cores_affinity")
         val USE_EXTRA_BUFTS = booleanPreferencesKey("use_extra_bufts")
         val USE_MLOCK = booleanPreferencesKey("use_mlock")
+        val STREAMING_UPDATE_INTERVAL_MS = longPreferencesKey("streaming_update_interval_ms")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.dataStore.data.map { prefs ->
@@ -59,7 +64,10 @@ class UserPreferencesDataStore(private val context: Context) {
             threadCountOverride = (prefs[Keys.THREAD_COUNT_OVERRIDE] ?: 0).coerceIn(0, 16),
             pinBigCoresAffinity = prefs[Keys.PIN_BIG_CORES_AFFINITY] ?: true,
             useExtraBufts = prefs[Keys.USE_EXTRA_BUFTS] ?: true,
-            useMlock = prefs[Keys.USE_MLOCK] ?: false
+            useMlock = prefs[Keys.USE_MLOCK] ?: false,
+            streamingUpdateIntervalMs = clampStreamingUpdateIntervalMs(
+                prefs[Keys.STREAMING_UPDATE_INTERVAL_MS] ?: DEFAULT_STREAMING_UPDATE_INTERVAL_MS
+            )
         )
     }
 
@@ -73,6 +81,12 @@ class UserPreferencesDataStore(private val context: Context) {
 
     suspend fun setDefaultMaxTokens(maxTokens: Int) {
         context.dataStore.edit { it[Keys.DEFAULT_MAX_TOKENS] = maxTokens.coerceIn(256, 8192) }
+    }
+
+    suspend fun setStreamingUpdateIntervalMs(intervalMs: Long) {
+        context.dataStore.edit {
+            it[Keys.STREAMING_UPDATE_INTERVAL_MS] = clampStreamingUpdateIntervalMs(intervalMs)
+        }
     }
 
     suspend fun setEngineRuntimeSettings(

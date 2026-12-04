@@ -108,6 +108,7 @@ fun ModelsScreen(
     val searchQuery by viewModel.modelSearchQuery.collectAsStateWithLifecycle()
     val downloadStates by viewModel.downloadStates.collectAsStateWithLifecycle()
     val mmprojDownloadStates by viewModel.mmprojDownloadStates.collectAsStateWithLifecycle()
+    val visionReady by viewModel.visionReady.collectAsStateWithLifecycle()
 
     var showAddSourceSheet by remember { mutableStateOf(false) }
     var showAddCustomDialog by remember { mutableStateOf(false) }
@@ -281,6 +282,7 @@ fun ModelsScreen(
                         items(installedModels, key = { it.id }) { slot ->
                             AtomicModelCard(
                                 slot = slot,
+                                isActiveSlotVisionReady = slot.isActive && visionReady,
                                 downloadState = downloadStates[slot.id],
                                 mmprojDownloadState = mmprojDownloadStates[slot.id],
                                 onStartChat = { onStartChatWithSlot(slot.id) },
@@ -323,6 +325,7 @@ fun ModelsScreen(
                         items(popularModels, key = { it.id }) { slot ->
                             AtomicModelCard(
                                 slot = slot,
+                                isActiveSlotVisionReady = false,
                                 downloadState = downloadStates[slot.id],
                                 mmprojDownloadState = mmprojDownloadStates[slot.id],
                                 onStartChat = { onStartChatWithSlot(slot.id) },
@@ -393,6 +396,7 @@ fun ModelsScreen(
 @Composable
 private fun AtomicModelCard(
     slot: ModelSlotEntity,
+    isActiveSlotVisionReady: Boolean,
     downloadState: ModelDownloadState?,
     mmprojDownloadState: ModelDownloadState?,
     onStartChat: () -> Unit,
@@ -656,7 +660,9 @@ private fun AtomicModelCard(
             }
 
             if (slot.isInstalled && !slot.localFilePath.isNullOrBlank()) {
-                val hasMmproj = !slot.mmprojFilePath.isNullOrBlank()
+                val hasExternalMmproj = !slot.mmprojFilePath.isNullOrBlank()
+                val hasIntegratedVision = isActiveSlotVisionReady && !hasExternalMmproj
+                val hasVision = hasExternalMmproj || hasIntegratedVision
                 val isMmprojDownloading = mmprojDownloadState?.status == DownloadStatus.DOWNLOADING
                 val isMmprojError = mmprojDownloadState?.status == DownloadStatus.ERROR
 
@@ -684,25 +690,25 @@ private fun AtomicModelCard(
                                 Icon(
                                     imageVector = NucleoIcons.Image,
                                     contentDescription = null,
-                                    tint = if (hasMmproj) TagGreenFg else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    tint = if (hasVision) TagGreenFg else MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Text(
-                                    text = "Visão (mmproj)",
+                                    text = if (hasIntegratedVision) "Visão integrada" else "Visão (mmproj)",
                                     style = MaterialTheme.typography.labelLarge,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                             }
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
-                                color = if (hasMmproj) TagGreenBg else MaterialTheme.colorScheme.surfaceContainerHigh
+                                color = if (hasVision) TagGreenBg else MaterialTheme.colorScheme.surfaceContainerHigh
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    if (hasMmproj) {
+                                    if (hasVision) {
                                         Icon(
                                             imageVector = NucleoIcons.CheckCircle,
                                             contentDescription = null,
@@ -713,11 +719,12 @@ private fun AtomicModelCard(
                                     Text(
                                         text = when {
                                             isMmprojDownloading -> "Baixando..."
-                                            hasMmproj -> "Pronto"
+                                            hasExternalMmproj -> "Pronto"
+                                            hasIntegratedVision -> "Integrada"
                                             else -> "Sem mmproj"
                                         },
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = if (hasMmproj) TagGreenFg else MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = if (hasVision) TagGreenFg else MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                             }
@@ -773,7 +780,7 @@ private fun AtomicModelCard(
                                     }
                                 }
 
-                                hasMmproj -> {
+                                hasExternalMmproj -> {
                                     OutlinedButton(
                                         onClick = onImportLocalMmproj,
                                         shape = RoundedCornerShape(50),

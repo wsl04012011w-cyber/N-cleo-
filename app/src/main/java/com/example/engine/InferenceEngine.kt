@@ -65,6 +65,28 @@ fun formatContextTokensLabel(tokens: Int): String {
     }
 }
 
+const val MIN_STREAMING_UPDATE_INTERVAL_MS = 100L
+const val MAX_STREAMING_UPDATE_INTERVAL_MS = 10_000L
+const val DEFAULT_STREAMING_UPDATE_INTERVAL_MS = 1000L
+
+val STREAMING_INTERVAL_STEPS_MS = listOf(
+    100L, 200L, 300L, 500L, 750L, 1000L,
+    1500L, 2000L, 3000L, 4000L, 5000L,
+    6000L, 7000L, 8000L, 9000L, 10_000L
+)
+
+fun clampStreamingUpdateIntervalMs(intervalMs: Long): Long =
+    intervalMs.coerceIn(MIN_STREAMING_UPDATE_INTERVAL_MS, MAX_STREAMING_UPDATE_INTERVAL_MS)
+
+fun formatStreamingIntervalLabel(intervalMs: Long): String {
+    val safe = clampStreamingUpdateIntervalMs(intervalMs)
+    return when {
+        safe < 1000L -> "$safe ms"
+        safe % 1000L == 0L -> "${safe / 1000L} s"
+        else -> String.format(java.util.Locale.US, "%.1f s", safe / 1000f)
+    }
+}
+
 data class ChatAttachment(
     val id: String = UUID.randomUUID().toString(),
     val displayName: String,
