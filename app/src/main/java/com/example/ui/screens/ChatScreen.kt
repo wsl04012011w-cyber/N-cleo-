@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.engine.ChatAttachment
 import com.example.engine.EngineState
+import com.example.engine.TermuxAgentJson
 import com.example.ui.components.AtomicChatInputBar
 import com.example.ui.components.AtomicDrawerContent
 import com.example.ui.components.AtomicEmptyState
@@ -152,6 +153,7 @@ fun ChatScreen(
     LaunchedEffect(
         messages.lastOrNull()?.content?.length,
         streamingMessage?.content?.length,
+        streamingMessage?.agentActions?.size,
         promptProgress?.processedTokens,
         isGenerating
     ) {
@@ -201,6 +203,7 @@ fun ChatScreen(
                             activeAssistantName = currentAssistantName,
                             isDefaultAssistant = isDefaultAssistant,
                             isModelLoading = engineStatus == EngineState.INITIALIZING,
+                            isTermuxAgentActive = preferences.isTermuxAgentConfigured,
                             onSelectAssistantChip = { showPlusSheet = true },
                             onSelectStarterPrompt = { starter ->
                                 viewModel.sendMessage(overrideText = starter)
@@ -231,12 +234,17 @@ fun ChatScreen(
                                 } else {
                                     message
                                 }
+                                val resolvedActions = streamOverride?.agentActions
+                                    ?: remember(message.agentActionsJson) {
+                                        TermuxAgentJson.decodeAgentActions(message.agentActionsJson)
+                                    }
                                 AtomicMessageItem(
                                     message = displayMessage,
                                     isCurrentlyStreaming = isStreamingThis,
                                     showTelemetry = preferences.showTokenTelemetry,
                                     engineStatus = engineStatus,
                                     promptProgress = if (isStreamingThis) promptProgress else null,
+                                    agentActions = resolvedActions,
                                     onCopyContent = { text ->
                                         clipboardManager.setText(AnnotatedString(text))
                                         scope.launch {

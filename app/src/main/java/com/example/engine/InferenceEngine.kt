@@ -130,7 +130,9 @@ data class InferenceRequest(
     val modelSlot: ModelSlotEntity,
     val parameters: GenerationParameters,
     val thinkingMode: String = "on",
-    val runtimeConfig: EngineRuntimeConfig = EngineRuntimeConfig()
+    val runtimeConfig: EngineRuntimeConfig = EngineRuntimeConfig(),
+    val termuxTunnelUrl: String = "",
+    val termuxAgentToken: String = ""
 )
 
 data class GenerationChunk(
@@ -142,7 +144,8 @@ data class GenerationChunk(
     val prefillProcessedTokens: Int = 0,
     val prefillTotalTokens: Int = 0,
     val prefillPhaseLabel: String = "Processando prompt",
-    val contextNotice: ContextAdaptationNotice? = null
+    val contextNotice: ContextAdaptationNotice? = null,
+    val agentActions: List<AgentActionLog>? = null
 )
 
 data class EngineCapabilities(

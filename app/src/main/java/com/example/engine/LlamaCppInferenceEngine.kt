@@ -197,7 +197,8 @@ internal fun splitTextIntoChunks(text: String, maxChars: Int): List<String> {
 }
 
 class LlamaCppInferenceEngine(
-    private val context: Context
+    private val context: Context,
+    private val termuxAgentClient: TermuxAgentClient = TermuxAgentClient()
 ) : InferenceEngine {
 
     @Volatile
@@ -651,11 +652,20 @@ class LlamaCppInferenceEngine(
                     return@launch
                 }
 
+                val normalizedTermuxUrl = normalizeTermuxTunnelUrl(request.termuxTunnelUrl)
+                val isAgentMode = isValidTermuxTunnelUrl(normalizedTermuxUrl) &&
+                    request.termuxAgentToken.isNotBlank()
+                val effectiveSystemPrompt = if (isAgentMode) {
+                    TermuxAgentPromptAndParser.buildAgenticSystemPrompt(request.systemPrompt)
+                } else {
+                    request.systemPrompt
+                }
+
                 val textAttachments = loadedAttachments.filter { !it.textContent.isNullOrBlank() }
                 val totalAttachmentChars = textAttachments.sumOf { it.textContent?.length ?: 0 }
                 val cleanHistory = sanitizeHistoryForRequest(request)
                 val historyChars = cleanHistory.sumOf { it.content.length }
-                val basePromptChars = request.systemPrompt.length + request.userPrompt.length + historyChars
+                val basePromptChars = effectiveSystemPrompt.length + request.userPrompt.length + historyChars
                 val totalDirectChars = totalAttachmentChars + basePromptChars
 
                 var singlePassCharBudget = computeSinglePassCharBudget(actualCtx)
@@ -720,7 +730,7 @@ class LlamaCppInferenceEngine(
                 var effectiveHistory = cleanHistory
                 val currentHistoryChars = effectiveHistory.sumOf { it.content.length }
                 val needsHistoryCompression = effectiveHistory.size > 4 && (
-                    (request.systemPrompt.length + currentHistoryChars + request.userPrompt.length + totalAttachmentChars) > singlePassCharBudget ||
+                    (effectiveSystemPrompt.length + currentHistoryChars + request.userPrompt.length + totalAttachmentChars) > singlePassCharBudget ||
                         (actualCtx >= ramCeilingCtx && currentHistoryChars > (singlePassCharBudget * 0.45f).toInt())
                     )
 
@@ -775,7 +785,7 @@ class LlamaCppInferenceEngine(
 
                 val postCompressionHistoryChars = effectiveHistory.sumOf { it.content.length }
                 val totalContentToRead = totalAttachmentChars + request.userPrompt.length +
-                    request.systemPrompt.length + postCompressionHistoryChars
+                    effectiveSystemPrompt.length + postCompressionHistoryChars
                 val needsChunkedReading = totalContentToRead > singlePassCharBudget &&
                     (textAttachments.isNotEmpty() || request.userPrompt.length > (singlePassCharBudget * 0.65f).toInt())
 
@@ -804,7 +814,7 @@ class LlamaCppInferenceEngine(
                         request.userPrompt
                     }
                     buildChatArrays(
-                        systemPrompt = request.systemPrompt,
+                        systemPrompt = effectiveSystemPrompt,
                         history = effectiveHistory,
                         userPrompt = userPromptForFinalPass,
                         attachmentContextOverride = consolidatedContext,
@@ -813,7 +823,7 @@ class LlamaCppInferenceEngine(
                 } else {
                     val directContext = buildDirectAttachmentContext(loadedAttachments)
                     buildChatArrays(
-                        systemPrompt = request.systemPrompt,
+                        systemPrompt = effectiveSystemPrompt,
                         history = effectiveHistory,
                         userPrompt = request.userPrompt,
                         attachmentContextOverride = directContext,
@@ -826,221 +836,251 @@ class LlamaCppInferenceEngine(
                 val finalPhaseLabel = when {
                     decodedImages.isNotEmpty() -> "Analisando imagem"
                     needsChunkedReading -> "Consolidando resposta"
+                    isAgentMode -> "Agente Termux pensando"
                     else -> "Processando prompt"
                 }
 
-                NucleoLogger.i(
-                    "Inference",
-                    "Disparando nativeGenerateStream final: msgs=${roles.size}, imgs=${decodedImages.size}, promptChars=${contents.sumOf { it.length }}, temp=${request.parameters.temperature}, maxTokens=${request.parameters.maxTokens}, thinking=${request.thinkingMode}, jinja=${rc.useJinjaTemplate}"
-                )
-
-                val firstTokenReceived = AtomicBoolean(false)
-                val watchdogTriggered = AtomicBoolean(false)
-                val lastActivityAt = AtomicLong(System.currentTimeMillis())
-                var generationStartMs = 0L
-                var prefillStartMs = 0L
-                var prefillLastTokens = 0
-                var prefillTotalTokensMax = 0
-
-                val watchdogJob = launchWatchdog(
-                    firstTokenReceived = firstTokenReceived,
-                    watchdogTriggered = watchdogTriggered,
-                    lastActivityAt = lastActivityAt,
-                    label = "resposta final"
-                )
-
-                var prefillLastEmitMs = 0L
-
-                val callback = object : LlamaCppNativeBridge.TokenCallback {
-                    override fun onPrefillProgress(processedTokens: Int, totalTokens: Int) {
-                        val nowMs = System.currentTimeMillis()
-                        if (prefillStartMs == 0L) {
-                            prefillStartMs = nowMs
-                        }
-                        if (processedTokens > prefillLastTokens) {
-                            prefillLastTokens = processedTokens
-                        }
-                        if (totalTokens > prefillTotalTokensMax) {
-                            prefillTotalTokensMax = totalTokens
-                        }
-                        lastActivityAt.set(nowMs)
-                        val isEdge = processedTokens == 0 || (totalTokens > 0 && processedTokens >= totalTokens)
-                        if (!isEdge && nowMs - prefillLastEmitMs < 180L) {
-                            return
-                        }
-                        prefillLastEmitMs = nowMs
-                        trySend(
-                            GenerationChunk(
-                                deltaText = "",
-                                isFinished = false,
-                                tokensGenerated = 0,
-                                elapsedMs = nowMs - startedAt,
-                                isPrefill = true,
-                                prefillProcessedTokens = processedTokens,
-                                prefillTotalTokens = totalTokens,
-                                prefillPhaseLabel = finalPhaseLabel
-                            )
-                        )
-                    }
-
-                    override fun onTokenBytes(bytes: ByteArray) {
-                        val nowMs = System.currentTimeMillis()
-                        lastActivityAt.set(nowMs)
-                        if (firstTokenReceived.compareAndSet(false, true)) {
-                            generationStartMs = nowMs
-                            watchdogJob.cancel()
-                        }
-                        val piece = String(bytes, StandardCharsets.UTF_8)
-                        tokenCount += 1
-                        emittedChars += piece.length
-                        if (tokenCount == 1) {
-                            NucleoLogger.i(
-                                "Inference",
-                                "Primeiro chunk recebido em ${nowMs - startedAt} ms (${piece.length} chars)"
-                            )
-                        }
-                        val decodeElapsed = if (generationStartMs > 0L) {
-                            (nowMs - generationStartMs).coerceAtLeast(1L)
-                        } else {
-                            (nowMs - startedAt).coerceAtLeast(1L)
-                        }
-                        trySend(
-                            GenerationChunk(
-                                deltaText = piece,
-                                isFinished = false,
-                                tokensGenerated = tokenCount,
-                                elapsedMs = decodeElapsed
-                            )
-                        )
-                    }
-                }
-
-                val imageRgbs = decodedImages.map { it.rgbBytes }.toTypedArray()
-                val imageWidths = decodedImages.map { it.width }.toIntArray()
-                val imageHeights = decodedImages.map { it.height }.toIntArray()
-
-                val result = try {
-                    LlamaCppNativeBridge.nativeGenerateStream(
-                        roles = roles,
-                        contents = contents,
-                        temperature = request.parameters.temperature,
-                        topP = request.parameters.topP,
-                        topK = request.parameters.topK,
-                        repeatPenalty = request.parameters.repeatPenalty,
-                        maxTokens = request.parameters.maxTokens,
-                        thinkingMode = request.thinkingMode,
-                        useJinja = rc.useJinjaTemplate,
+                if (isAgentMode) {
+                    NucleoLogger.i(
+                        "TermuxAgent",
+                        "Iniciando ciclo agêntico (url=$normalizedTermuxUrl, msgs=${roles.size}, ctx=$actualCtx)"
+                    )
+                    val imageRgbs = decodedImages.map { it.rgbBytes }.toTypedArray()
+                    val imageWidths = decodedImages.map { it.width }.toIntArray()
+                    val imageHeights = decodedImages.map { it.height }.toIntArray()
+                    val agentStats = runAgenticGenerationLoop(
+                        scope = this,
+                        channel = this@callbackFlow,
+                        request = request,
+                        tunnelUrl = normalizedTermuxUrl,
+                        token = request.termuxAgentToken.trim(),
+                        initialRoles = roles,
+                        initialContents = contents,
                         imageRgbs = imageRgbs,
                         imageWidths = imageWidths,
                         imageHeights = imageHeights,
-                        callback = callback
+                        actualCtx = actualCtx,
+                        singlePassCharBudget = singlePassCharBudget,
+                        initialPhaseLabel = finalPhaseLabel,
+                        startedAt = startedAt
                     )
-                } finally {
-                    watchdogJob.cancel()
-                }
-                LlamaCppNativeBridge.drainLogsToLogger()
-
-                val nowEnd = System.currentTimeMillis()
-                val elapsed = if (generationStartMs > 0L) {
-                    (nowEnd - generationStartMs).coerceAtLeast(1L)
+                    tokenCount = agentStats.first
+                    emittedChars = agentStats.second
+                    finishedNormally = true
                 } else {
-                    (nowEnd - startedAt).coerceAtLeast(1L)
-                }
-                val thermalEnd = readThermalStatusLabel()
-                val prefillTokens = maxOf(prefillTotalTokensMax, prefillLastTokens)
-                val prefillMs = if (prefillStartMs > 0L && generationStartMs > prefillStartMs) {
-                    (generationStartMs - prefillStartMs).coerceAtLeast(1L)
-                } else {
-                    0L
-                }
-                val ppTokPerSec = if (prefillTokens > 0 && prefillMs > 0L) {
-                    (prefillTokens * 1000.0) / prefillMs
-                } else {
-                    0.0
-                }
-                val finalGenTokens = result.coerceAtLeast(tokenCount)
-                val tgTokPerSec = if (finalGenTokens > 0 && elapsed > 0L) {
-                    (finalGenTokens * 1000.0) / elapsed
-                } else {
-                    0.0
-                }
-                val threadLabel = if (rc.threadCountOverride > 0) "${rc.threadCountOverride}" else "auto"
-
-                NucleoLogger.i(
-                    "Telemetry",
-                    String.format(
-                        Locale.US,
-                        "Geração: model=%s quant=%s threads=%s affinity=%s ctx=%d kv=%s/%s fa=%s extra_bufts=%s pp=%dtok (%.2f t/s) tg=%dtok (%.2f t/s) thermal=%s->%s",
-                        request.modelSlot.displayName,
-                        request.modelSlot.quantizationLabel,
-                        threadLabel,
-                        rc.pinBigCoresAffinity,
-                        actualCtx,
-                        rc.kvCacheTypeK,
-                        rc.kvCacheTypeV,
-                        rc.flashAttentionMode,
-                        rc.useExtraBufts,
-                        prefillTokens,
-                        ppTokPerSec,
-                        finalGenTokens,
-                        tgTokPerSec,
-                        thermalStart,
-                        thermalEnd
+                    NucleoLogger.i(
+                        "Inference",
+                        "Disparando nativeGenerateStream final: msgs=${roles.size}, imgs=${decodedImages.size}, promptChars=${contents.sumOf { it.length }}, temp=${request.parameters.temperature}, maxTokens=${request.parameters.maxTokens}, thinking=${request.thinkingMode}, jinja=${rc.useJinjaTemplate}"
                     )
-                )
-                NucleoLogger.i(
-                    "Inference",
-                    "nativeGenerateStream retornou result=$result, callbacks=$tokenCount, chars=$emittedChars, decodeElapsed=${elapsed}ms, totalElapsed=${nowEnd - startedAt}ms, watchdog=${watchdogTriggered.get()}"
-                )
 
-                if (watchdogTriggered.get()) {
-                    _status.value = EngineState.ERROR
-                    trySend(
-                        GenerationChunk(
-                            deltaText = "[Tempo limite excedido: 60 s sem progresso do motor durante o prefill/decode. Consulte os logs em Downloads/NucleoChat.]",
-                            isFinished = true,
-                            tokensGenerated = tokenCount,
-                            elapsedMs = elapsed
-                        )
+                    val firstTokenReceived = AtomicBoolean(false)
+                    val watchdogTriggered = AtomicBoolean(false)
+                    val lastActivityAt = AtomicLong(System.currentTimeMillis())
+                    var generationStartMs = 0L
+                    var prefillStartMs = 0L
+                    var prefillLastTokens = 0
+                    var prefillTotalTokensMax = 0
+
+                    val watchdogJob = launchWatchdog(
+                        firstTokenReceived = firstTokenReceived,
+                        watchdogTriggered = watchdogTriggered,
+                        lastActivityAt = lastActivityAt,
+                        label = "resposta final"
                     )
-                } else if (result < 0) {
-                    _status.value = EngineState.ERROR
-                    val errText = when (result) {
-                        -10 -> "Projetor multimodal (`mmproj`) não carregado ou incompatível com este modelo."
-                        -11 -> "Não foi possível processar os tokens da imagem no projetor multimodal (`mmproj`)."
-                        -12 -> "A imagem mais o histórico excedem o contexto atual (${formatContextTokensLabel(actualCtx)}). Aumente o contexto ou inicie um novo chat."
-                        else -> "\n\n[Erro nativo llama.cpp: código $result. Consulte Downloads/NucleoChat]"
+
+                    var prefillLastEmitMs = 0L
+
+                    val callback = object : LlamaCppNativeBridge.TokenCallback {
+                        override fun onPrefillProgress(processedTokens: Int, totalTokens: Int) {
+                            val nowMs = System.currentTimeMillis()
+                            if (prefillStartMs == 0L) {
+                                prefillStartMs = nowMs
+                            }
+                            if (processedTokens > prefillLastTokens) {
+                                prefillLastTokens = processedTokens
+                            }
+                            if (totalTokens > prefillTotalTokensMax) {
+                                prefillTotalTokensMax = totalTokens
+                            }
+                            lastActivityAt.set(nowMs)
+                            val isEdge = processedTokens == 0 || (totalTokens > 0 && processedTokens >= totalTokens)
+                            if (!isEdge && nowMs - prefillLastEmitMs < 180L) {
+                                return
+                            }
+                            prefillLastEmitMs = nowMs
+                            trySend(
+                                GenerationChunk(
+                                    deltaText = "",
+                                    isFinished = false,
+                                    tokensGenerated = 0,
+                                    elapsedMs = nowMs - startedAt,
+                                    isPrefill = true,
+                                    prefillProcessedTokens = processedTokens,
+                                    prefillTotalTokens = totalTokens,
+                                    prefillPhaseLabel = finalPhaseLabel
+                                )
+                            )
+                        }
+
+                        override fun onTokenBytes(bytes: ByteArray) {
+                            val nowMs = System.currentTimeMillis()
+                            lastActivityAt.set(nowMs)
+                            if (firstTokenReceived.compareAndSet(false, true)) {
+                                generationStartMs = nowMs
+                                watchdogJob.cancel()
+                            }
+                            val piece = String(bytes, StandardCharsets.UTF_8)
+                            tokenCount += 1
+                            emittedChars += piece.length
+                            if (tokenCount == 1) {
+                                NucleoLogger.i(
+                                    "Inference",
+                                    "Primeiro chunk recebido em ${nowMs - startedAt} ms (${piece.length} chars)"
+                                )
+                            }
+                            val decodeElapsed = if (generationStartMs > 0L) {
+                                (nowMs - generationStartMs).coerceAtLeast(1L)
+                            } else {
+                                (nowMs - startedAt).coerceAtLeast(1L)
+                            }
+                            trySend(
+                                GenerationChunk(
+                                    deltaText = piece,
+                                    isFinished = false,
+                                    tokensGenerated = tokenCount,
+                                    elapsedMs = decodeElapsed
+                                )
+                            )
+                        }
                     }
-                    trySend(
-                        GenerationChunk(
-                            deltaText = errText,
-                            isFinished = true,
-                            tokensGenerated = tokenCount,
-                            elapsedMs = elapsed
+
+                    val imageRgbs = decodedImages.map { it.rgbBytes }.toTypedArray()
+                    val imageWidths = decodedImages.map { it.width }.toIntArray()
+                    val imageHeights = decodedImages.map { it.height }.toIntArray()
+
+                    val result = try {
+                        LlamaCppNativeBridge.nativeGenerateStream(
+                            roles = roles,
+                            contents = contents,
+                            temperature = request.parameters.temperature,
+                            topP = request.parameters.topP,
+                            topK = request.parameters.topK,
+                            repeatPenalty = request.parameters.repeatPenalty,
+                            maxTokens = request.parameters.maxTokens,
+                            thinkingMode = request.thinkingMode,
+                            useJinja = rc.useJinjaTemplate,
+                            imageRgbs = imageRgbs,
+                            imageWidths = imageWidths,
+                            imageHeights = imageHeights,
+                            callback = callback
+                        )
+                    } finally {
+                        watchdogJob.cancel()
+                    }
+                    LlamaCppNativeBridge.drainLogsToLogger()
+
+                    val nowEnd = System.currentTimeMillis()
+                    val elapsed = if (generationStartMs > 0L) {
+                        (nowEnd - generationStartMs).coerceAtLeast(1L)
+                    } else {
+                        (nowEnd - startedAt).coerceAtLeast(1L)
+                    }
+                    val thermalEnd = readThermalStatusLabel()
+                    val prefillTokens = maxOf(prefillTotalTokensMax, prefillLastTokens)
+                    val prefillMs = if (prefillStartMs > 0L && generationStartMs > prefillStartMs) {
+                        (generationStartMs - prefillStartMs).coerceAtLeast(1L)
+                    } else {
+                        0L
+                    }
+                    val ppTokPerSec = if (prefillTokens > 0 && prefillMs > 0L) {
+                        (prefillTokens * 1000.0) / prefillMs
+                    } else {
+                        0.0
+                    }
+                    val finalGenTokens = result.coerceAtLeast(tokenCount)
+                    val tgTokPerSec = if (finalGenTokens > 0 && elapsed > 0L) {
+                        (finalGenTokens * 1000.0) / elapsed
+                    } else {
+                        0.0
+                    }
+                    val threadLabel = if (rc.threadCountOverride > 0) "${rc.threadCountOverride}" else "auto"
+
+                    NucleoLogger.i(
+                        "Telemetry",
+                        String.format(
+                            Locale.US,
+                            "Geração: model=%s quant=%s threads=%s affinity=%s ctx=%d kv=%s/%s fa=%s extra_bufts=%s pp=%dtok (%.2f t/s) tg=%dtok (%.2f t/s) thermal=%s->%s",
+                            request.modelSlot.displayName,
+                            request.modelSlot.quantizationLabel,
+                            threadLabel,
+                            rc.pinBigCoresAffinity,
+                            actualCtx,
+                            rc.kvCacheTypeK,
+                            rc.kvCacheTypeV,
+                            rc.flashAttentionMode,
+                            rc.useExtraBufts,
+                            prefillTokens,
+                            ppTokPerSec,
+                            finalGenTokens,
+                            tgTokPerSec,
+                            thermalStart,
+                            thermalEnd
                         )
                     )
-                } else if (emittedChars == 0 && isActive) {
-                    _status.value = EngineState.READY
-                    trySend(
-                        GenerationChunk(
-                            deltaText = "[O modelo não retornou texto visível (tokens=$result). Consulte os detalhes em Downloads/NucleoChat.]",
-                            isFinished = true,
-                            tokensGenerated = result.coerceAtLeast(tokenCount),
-                            elapsedMs = elapsed
-                        )
+                    NucleoLogger.i(
+                        "Inference",
+                        "nativeGenerateStream retornou result=$result, callbacks=$tokenCount, chars=$emittedChars, decodeElapsed=${elapsed}ms, totalElapsed=${nowEnd - startedAt}ms, watchdog=${watchdogTriggered.get()}"
                     )
-                } else {
-                    _status.value = EngineState.READY
-                    trySend(
-                        GenerationChunk(
-                            deltaText = "",
-                            isFinished = true,
-                            tokensGenerated = result.coerceAtLeast(tokenCount),
-                            elapsedMs = elapsed
+
+                    if (watchdogTriggered.get()) {
+                        _status.value = EngineState.ERROR
+                        trySend(
+                            GenerationChunk(
+                                deltaText = "[Tempo limite excedido: 60 s sem progresso do motor durante o prefill/decode. Consulte os logs em Downloads/NucleoChat.]",
+                                isFinished = true,
+                                tokensGenerated = tokenCount,
+                                elapsedMs = elapsed
+                            )
                         )
-                    )
+                    } else if (result < 0) {
+                        _status.value = EngineState.ERROR
+                        val errText = when (result) {
+                            -10 -> "Projetor multimodal (`mmproj`) não carregado ou incompatível com este modelo."
+                            -11 -> "Não foi possível processar os tokens da imagem no projetor multimodal (`mmproj`)."
+                            -12 -> "A imagem mais o histórico excedem o contexto atual (${formatContextTokensLabel(actualCtx)}). Aumente o contexto ou inicie um novo chat."
+                            else -> "\n\n[Erro nativo llama.cpp: código $result. Consulte Downloads/NucleoChat]"
+                        }
+                        trySend(
+                            GenerationChunk(
+                                deltaText = errText,
+                                isFinished = true,
+                                tokensGenerated = tokenCount,
+                                elapsedMs = elapsed
+                            )
+                        )
+                    } else if (emittedChars == 0 && isActive) {
+                        _status.value = EngineState.READY
+                        trySend(
+                            GenerationChunk(
+                                deltaText = "[O modelo não retornou texto visível (tokens=$result). Consulte os detalhes em Downloads/NucleoChat.]",
+                                isFinished = true,
+                                tokensGenerated = result.coerceAtLeast(tokenCount),
+                                elapsedMs = elapsed
+                            )
+                        )
+                    } else {
+                        _status.value = EngineState.READY
+                        trySend(
+                            GenerationChunk(
+                                deltaText = "",
+                                isFinished = true,
+                                tokensGenerated = result.coerceAtLeast(tokenCount),
+                                elapsedMs = elapsed
+                            )
+                        )
+                    }
+                    finishedNormally = true
                 }
-                finishedNormally = true
             } catch (ce: CancellationException) {
                 NucleoLogger.i("Inference", "Inferência cancelada após ${System.currentTimeMillis() - startedAt} ms")
                 throw ce
@@ -1076,6 +1116,331 @@ class LlamaCppInferenceEngine(
             LlamaCppNativeBridge.drainLogsToLogger()
         }
     }.buffer(Channel.UNLIMITED)
+
+    private suspend fun runAgenticGenerationLoop(
+        scope: CoroutineScope,
+        channel: ProducerScope<GenerationChunk>,
+        request: InferenceRequest,
+        tunnelUrl: String,
+        token: String,
+        initialRoles: Array<String>,
+        initialContents: Array<String>,
+        imageRgbs: Array<ByteArray>,
+        imageWidths: IntArray,
+        imageHeights: IntArray,
+        actualCtx: Int,
+        singlePassCharBudget: Int,
+        initialPhaseLabel: String,
+        startedAt: Long
+    ): Pair<Int, Int> {
+        val maxToolRounds = 8
+        val workingRoles = initialRoles.toMutableList()
+        val workingContents = initialContents.toMutableList()
+        val actionLogs = mutableListOf<AgentActionLog>()
+        val readFileLineCounts = mutableMapOf<String, Int>()
+        var cumulativeTokens = 0
+        var cumulativeVisibleChars = 0
+        val rc = request.runtimeConfig
+
+        for (step in 1..(maxToolRounds + 1)) {
+            scope.coroutineContext.ensureActive()
+            trimWorkingConversationForBudget(workingRoles, workingContents, singlePassCharBudget)
+
+            val stepRaw = StringBuilder()
+            var stepEmittedVisibleChars = 0
+            var stepTokens = 0
+            val firstTokenReceived = AtomicBoolean(false)
+            val watchdogTriggered = AtomicBoolean(false)
+            val toolCallDetected = AtomicBoolean(false)
+            val lastActivityAt = AtomicLong(System.currentTimeMillis())
+            var generationStartMs = 0L
+            var prefillLastEmitMs = 0L
+
+            val phaseLabel = if (step == 1) initialPhaseLabel else "Analisando resultado (${step - 1})"
+            val watchdogJob = scope.launchWatchdog(
+                firstTokenReceived = firstTokenReceived,
+                watchdogTriggered = watchdogTriggered,
+                lastActivityAt = lastActivityAt,
+                label = "agente passo $step"
+            )
+
+            val callback = object : LlamaCppNativeBridge.TokenCallback {
+                override fun onPrefillProgress(processedTokens: Int, totalTokens: Int) {
+                    val nowMs = System.currentTimeMillis()
+                    lastActivityAt.set(nowMs)
+                    val isEdge = processedTokens == 0 || (totalTokens > 0 && processedTokens >= totalTokens)
+                    if (!isEdge && nowMs - prefillLastEmitMs < 180L) {
+                        return
+                    }
+                    prefillLastEmitMs = nowMs
+                    channel.trySend(
+                        GenerationChunk(
+                            deltaText = "",
+                            isFinished = false,
+                            tokensGenerated = cumulativeTokens,
+                            elapsedMs = nowMs - startedAt,
+                            isPrefill = true,
+                            prefillProcessedTokens = processedTokens,
+                            prefillTotalTokens = totalTokens,
+                            prefillPhaseLabel = phaseLabel,
+                            agentActions = actionLogs.toList().takeIf { it.isNotEmpty() }
+                        )
+                    )
+                }
+
+                override fun onTokenBytes(bytes: ByteArray) {
+                    val nowMs = System.currentTimeMillis()
+                    lastActivityAt.set(nowMs)
+                    if (firstTokenReceived.compareAndSet(false, true)) {
+                        generationStartMs = nowMs
+                        watchdogJob.cancel()
+                    }
+                    val piece = String(bytes, StandardCharsets.UTF_8)
+                    stepRaw.append(piece)
+                    stepTokens += 1
+
+                    val currentRaw = stepRaw.toString()
+                    val sanitizedVisible = TermuxAgentPromptAndParser.stripToolCallArtifacts(
+                        text = currentRaw,
+                        isStreaming = true
+                    )
+                    if (sanitizedVisible.length > stepEmittedVisibleChars) {
+                        val rawDelta = sanitizedVisible.substring(stepEmittedVisibleChars)
+                        val delta = if (stepEmittedVisibleChars == 0 && cumulativeVisibleChars > 0 && rawDelta.isNotBlank()) {
+                            "\n\n$rawDelta"
+                        } else {
+                            rawDelta
+                        }
+                        stepEmittedVisibleChars = sanitizedVisible.length
+                        cumulativeVisibleChars += delta.length
+                        val decodeElapsed = if (generationStartMs > 0L) {
+                            (nowMs - generationStartMs).coerceAtLeast(1L)
+                        } else {
+                            (nowMs - startedAt).coerceAtLeast(1L)
+                        }
+                        channel.trySend(
+                            GenerationChunk(
+                                deltaText = delta,
+                                isFinished = false,
+                                tokensGenerated = cumulativeTokens + stepTokens,
+                                elapsedMs = decodeElapsed,
+                                agentActions = actionLogs.toList().takeIf { it.isNotEmpty() }
+                            )
+                        )
+                    }
+
+                    if (step <= maxToolRounds && !toolCallDetected.get()) {
+                        val detected = TermuxAgentPromptAndParser.extractNextToolCall(currentRaw)
+                        if (detected != null && toolCallDetected.compareAndSet(false, true)) {
+                            NucleoLogger.i(
+                                "TermuxAgent",
+                                "Tool call detectado no passo $step: ${detected.toolName}"
+                            )
+                            LlamaCppNativeBridge.nativeCancel()
+                        }
+                    }
+                }
+            }
+
+            val stepImageRgbs = if (step == 1) imageRgbs else emptyArray()
+            val stepImageWidths = if (step == 1) imageWidths else IntArray(0)
+            val stepImageHeights = if (step == 1) imageHeights else IntArray(0)
+
+            val result = try {
+                LlamaCppNativeBridge.nativeGenerateStream(
+                    roles = workingRoles.toTypedArray(),
+                    contents = workingContents.toTypedArray(),
+                    temperature = request.parameters.temperature,
+                    topP = request.parameters.topP,
+                    topK = request.parameters.topK,
+                    repeatPenalty = request.parameters.repeatPenalty,
+                    maxTokens = request.parameters.maxTokens,
+                    thinkingMode = request.thinkingMode,
+                    useJinja = rc.useJinjaTemplate,
+                    imageRgbs = stepImageRgbs,
+                    imageWidths = stepImageWidths,
+                    imageHeights = stepImageHeights,
+                    callback = callback
+                )
+            } finally {
+                watchdogJob.cancel()
+            }
+            LlamaCppNativeBridge.drainLogsToLogger()
+
+            val stepGenTokens = result.coerceAtLeast(stepTokens)
+            cumulativeTokens += stepGenTokens
+            val nowEnd = System.currentTimeMillis()
+            val totalElapsed = (nowEnd - startedAt).coerceAtLeast(1L)
+
+            if (watchdogTriggered.get()) {
+                _status.value = EngineState.ERROR
+                channel.trySend(
+                    GenerationChunk(
+                        deltaText = "[Tempo limite excedido: 60 s sem progresso do motor durante o ciclo do agente.]",
+                        isFinished = true,
+                        tokensGenerated = cumulativeTokens,
+                        elapsedMs = totalElapsed,
+                        agentActions = actionLogs.toList().takeIf { it.isNotEmpty() }
+                    )
+                )
+                return cumulativeTokens to cumulativeVisibleChars
+            }
+
+            if (result < 0) {
+                _status.value = EngineState.ERROR
+                val errText = when (result) {
+                    -10 -> "Projetor multimodal (`mmproj`) não carregado ou incompatível com este modelo."
+                    -11 -> "Não foi possível processar os tokens da imagem no projetor multimodal (`mmproj`)."
+                    -12 -> "O histórico do agente excedeu o contexto atual (${formatContextTokensLabel(actualCtx)}). Aumente o contexto ou inicie um novo chat."
+                    else -> "\n\n[Erro nativo llama.cpp: código $result. Consulte Downloads/NucleoChat]"
+                }
+                channel.trySend(
+                    GenerationChunk(
+                        deltaText = errText,
+                        isFinished = true,
+                        tokensGenerated = cumulativeTokens,
+                        elapsedMs = totalElapsed,
+                        agentActions = actionLogs.toList().takeIf { it.isNotEmpty() }
+                    )
+                )
+                return cumulativeTokens to cumulativeVisibleChars
+            }
+
+            val finalRaw = stepRaw.toString()
+            val finalVisible = TermuxAgentPromptAndParser.stripToolCallArtifacts(
+                text = finalRaw,
+                isStreaming = false
+            )
+            if (finalVisible.length > stepEmittedVisibleChars) {
+                val rawDelta = finalVisible.substring(stepEmittedVisibleChars)
+                val delta = if (stepEmittedVisibleChars == 0 && cumulativeVisibleChars > 0 && rawDelta.isNotBlank()) {
+                    "\n\n$rawDelta"
+                } else {
+                    rawDelta
+                }
+                cumulativeVisibleChars += delta.length
+                channel.trySend(
+                    GenerationChunk(
+                        deltaText = delta,
+                        isFinished = false,
+                        tokensGenerated = cumulativeTokens,
+                        elapsedMs = totalElapsed,
+                        agentActions = actionLogs.toList().takeIf { it.isNotEmpty() }
+                    )
+                )
+            }
+
+            val parsedCall = if (step <= maxToolRounds) {
+                TermuxAgentPromptAndParser.extractNextToolCall(finalRaw)
+            } else {
+                null
+            }
+
+            if (parsedCall != null) {
+                scope.coroutineContext.ensureActive()
+                val runningAction = TermuxAgentPromptAndParser.createRunningAction(parsedCall)
+                actionLogs += runningAction
+                channel.trySend(
+                    GenerationChunk(
+                        deltaText = "",
+                        isFinished = false,
+                        tokensGenerated = cumulativeTokens,
+                        elapsedMs = System.currentTimeMillis() - startedAt,
+                        agentActions = actionLogs.toList()
+                    )
+                )
+
+                val toolResult = termuxAgentClient.executeTool(
+                    tunnelUrl = tunnelUrl,
+                    token = token,
+                    toolName = parsedCall.toolName,
+                    arguments = parsedCall.arguments
+                )
+                scope.coroutineContext.ensureActive()
+
+                val completedAction = TermuxAgentPromptAndParser.createCompletedAction(
+                    running = runningAction,
+                    call = parsedCall,
+                    result = toolResult,
+                    readFileLineCounts = readFileLineCounts
+                )
+                actionLogs[actionLogs.lastIndex] = completedAction
+                channel.trySend(
+                    GenerationChunk(
+                        deltaText = "",
+                        isFinished = false,
+                        tokensGenerated = cumulativeTokens,
+                        elapsedMs = System.currentTimeMillis() - startedAt,
+                        agentActions = actionLogs.toList()
+                    )
+                )
+
+                workingRoles += "assistant"
+                workingContents += parsedCall.rawBlock
+                workingRoles += "user"
+                val responseMsg = buildString {
+                    append(TermuxAgentPromptAndParser.formatToolResponseForModel(parsedCall.toolName, toolResult))
+                    if (step == maxToolRounds) {
+                        append("\n\nLimite de etapas atingido. Responda ao usuário agora resumindo o que foi feito e encontrado.")
+                    }
+                }
+                workingContents += responseMsg
+                continue
+            }
+
+            _status.value = EngineState.READY
+            val fallbackDelta = if (cumulativeVisibleChars == 0 && scope.isActive) {
+                if (actionLogs.isNotEmpty()) {
+                    "Ações concluídas no Termux."
+                } else {
+                    "[O modelo não retornou texto visível (tokens=$result). Consulte os detalhes em Downloads/NucleoChat.]"
+                }
+            } else {
+                ""
+            }
+            channel.trySend(
+                GenerationChunk(
+                    deltaText = fallbackDelta,
+                    isFinished = true,
+                    tokensGenerated = cumulativeTokens,
+                    elapsedMs = totalElapsed,
+                    agentActions = actionLogs.toList().takeIf { it.isNotEmpty() }
+                )
+            )
+            return cumulativeTokens to (cumulativeVisibleChars + fallbackDelta.length)
+        }
+
+        _status.value = EngineState.READY
+        channel.trySend(
+            GenerationChunk(
+                deltaText = "",
+                isFinished = true,
+                tokensGenerated = cumulativeTokens,
+                elapsedMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L),
+                agentActions = actionLogs.toList().takeIf { it.isNotEmpty() }
+            )
+        )
+        return cumulativeTokens to cumulativeVisibleChars
+    }
+
+    private fun trimWorkingConversationForBudget(
+        roles: MutableList<String>,
+        contents: MutableList<String>,
+        charBudget: Int
+    ) {
+        val protectedPrefixCount = if (roles.firstOrNull() == "system") 2 else 1
+        while (roles.size > protectedPrefixCount + 2 && contents.sumOf { it.length } > charBudget) {
+            val removeIdx = protectedPrefixCount
+            if (removeIdx + 1 < roles.size) {
+                roles.removeAt(removeIdx)
+                contents.removeAt(removeIdx)
+                roles.removeAt(removeIdx)
+                contents.removeAt(removeIdx)
+            } else {
+                break
+            }
+        }
+    }
 
     private fun computeSinglePassCharBudget(ctxSize: Int): Int {
         val reserveTokens = minOf(ctxSize / 4, 2048).coerceAtLeast(512)

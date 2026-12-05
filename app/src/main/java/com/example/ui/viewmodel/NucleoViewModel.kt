@@ -11,6 +11,7 @@ import com.example.data.local.MessageEntity
 import com.example.data.local.ModelSlotEntity
 import com.example.data.local.UserPreferences
 import com.example.data.repository.NucleoRepository
+import com.example.engine.AgentActionLog
 import com.example.engine.ChatAttachment
 import com.example.engine.ContextAdaptationNotice
 import com.example.engine.ContextAdaptationPhase
@@ -18,6 +19,8 @@ import com.example.engine.EngineCapabilities
 import com.example.engine.EngineState
 import com.example.engine.GenerationParameters
 import com.example.engine.PromptProcessingProgress
+import com.example.engine.TermuxAgentJson
+import com.example.engine.TermuxHealthResult
 import com.example.engine.ThinkingCapability
 import com.example.engine.clampStreamingUpdateIntervalMs
 import com.example.ui.theme.AppThemeMode
@@ -62,8 +65,15 @@ data class StreamingMessageUiState(
     val messageId: String,
     val content: String,
     val tokenCount: Int,
-    val durationMs: Long
+    val durationMs: Long,
+    val agentActions: List<AgentActionLog> = emptyList()
 )
+
+sealed interface TermuxConnectionTestState {
+    data object Idle : TermuxConnectionTestState
+    data object Testing : TermuxConnectionTestState
+    data class Result(val health: TermuxHealthResult) : TermuxConnectionTestState
+}
 
 class NucleoViewModel(
     private val repository: NucleoRepository
@@ -125,6 +135,9 @@ class NucleoViewModel(
 
     private val _streamingMessage = MutableStateFlow<StreamingMessageUiState?>(null)
     val streamingMessage: StateFlow<StreamingMessageUiState?> = _streamingMessage.asStateFlow()
+
+    private val _termuxConnectionTestState = MutableStateFlow<TermuxConnectionTestState>(TermuxConnectionTestState.Idle)
+    val termuxConnectionTestState: StateFlow<TermuxConnectionTestState> = _termuxConnectionTestState.asStateFlow()
 
     val preferences: StateFlow<UserPreferences> = repository.preferencesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserPreferences())
@@ -432,6 +445,7 @@ class NucleoViewModel(
             val accumulated = StringBuilder()
             var lastTokens = 0
             var lastElapsed = 0L
+            var lastAgentActions: List<AgentActionLog> = emptyList()
             var dirty = false
             var streamTickerJob: Job? = null
 
@@ -500,7 +514,8 @@ class NucleoViewModel(
                                     messageId = pending.id,
                                     content = accumulated.toString(),
                                     tokenCount = lastTokens,
-                                    durationMs = lastElapsed
+                                    durationMs = lastElapsed,
+                                    agentActions = lastAgentActions
                                 )
                             }
                         }
@@ -527,16 +542,30 @@ class NucleoViewModel(
                             totalTokens = chunk.prefillTotalTokens,
                             phaseLabel = chunk.prefillPhaseLabel
                         )
+                        if (chunk.agentActions != null) {
+                            val prefillActionsSnapshot = synchronized(streamLock) {
+                                lastAgentActions = chunk.agentActions
+                                StreamingMessageUiState(
+                                    messageId = pending.id,
+                                    content = accumulated.toString(),
+                                    tokenCount = lastTokens,
+                                    durationMs = lastElapsed,
+                                    agentActions = lastAgentActions
+                                )
+                            }
+                            _streamingMessage.value = prefillActionsSnapshot
+                        }
                         return@collect
                     }
-                    if (chunk.contextNotice != null && chunk.deltaText.isEmpty() && !chunk.isFinished) {
+                    if (chunk.contextNotice != null && chunk.deltaText.isEmpty() && chunk.agentActions == null && !chunk.isFinished) {
                         return@collect
                     }
 
                     if (_promptProgress.value != null) {
                         _promptProgress.value = null
                     }
-                    val finishedSnapshot = synchronized(streamLock) {
+                    var actionsChanged = false
+                    val immediateSnapshot = synchronized(streamLock) {
                         if (chunk.deltaText.isNotEmpty()) {
                             accumulated.append(chunk.deltaText)
                             dirty = true
@@ -546,20 +575,26 @@ class NucleoViewModel(
                             lastElapsed = chunk.elapsedMs
                             dirty = true
                         }
-                        if (chunk.isFinished) {
+                        if (chunk.agentActions != null && chunk.agentActions != lastAgentActions) {
+                            lastAgentActions = chunk.agentActions
+                            actionsChanged = true
+                            dirty = true
+                        }
+                        if (chunk.isFinished || actionsChanged) {
                             dirty = false
                             StreamingMessageUiState(
                                 messageId = pending.id,
                                 content = accumulated.toString(),
                                 tokenCount = lastTokens,
-                                durationMs = lastElapsed
+                                durationMs = lastElapsed,
+                                agentActions = lastAgentActions
                             )
                         } else {
                             null
                         }
                     }
-                    if (finishedSnapshot != null) {
-                        _streamingMessage.value = finishedSnapshot
+                    if (immediateSnapshot != null) {
+                        _streamingMessage.value = immediateSnapshot
                     }
                 }
             } catch (t: Throwable) {
@@ -589,12 +624,13 @@ class NucleoViewModel(
                 }
                 val id = assistantMessageId
                 val finalState = synchronized(streamLock) {
-                    if (id != null && accumulated.isNotEmpty()) {
+                    if (id != null && (accumulated.isNotEmpty() || lastAgentActions.isNotEmpty())) {
                         StreamingMessageUiState(
                             messageId = id,
                             content = accumulated.toString(),
                             tokenCount = lastTokens,
-                            durationMs = lastElapsed
+                            durationMs = lastElapsed,
+                            agentActions = lastAgentActions
                         )
                     } else {
                         null
@@ -602,17 +638,21 @@ class NucleoViewModel(
                 }
                 if (id != null && finalState != null) {
                     _streamingMessage.value = finalState
+                    val encodedActions = TermuxAgentJson.encodeAgentActions(finalState.agentActions)
                     withContext(NonCancellable) {
                         repository.updateStreamingAssistantMessage(
                             messageId = id,
                             content = finalState.content,
                             tokenCount = finalState.tokenCount,
-                            durationMs = finalState.durationMs
+                            durationMs = finalState.durationMs,
+                            agentActionsJson = encodedActions
                         )
                         withTimeoutOrNull(250L) {
                             activeMessages.first { list ->
                                 list.any { msg ->
-                                    msg.id == id && msg.content.length >= finalState.content.length
+                                    msg.id == id &&
+                                        msg.content.length >= finalState.content.length &&
+                                        msg.agentActionsJson == encodedActions
                                 }
                             }
                         }
@@ -837,6 +877,25 @@ class NucleoViewModel(
         viewModelScope.launch {
             repository.setStreamingUpdateIntervalMs(clampStreamingUpdateIntervalMs(intervalMs))
         }
+    }
+
+    fun saveTermuxAgentConfig(tunnelUrl: String, token: String) {
+        viewModelScope.launch {
+            repository.setTermuxAgentConfig(tunnelUrl, token)
+            _termuxConnectionTestState.value = TermuxConnectionTestState.Idle
+        }
+    }
+
+    fun testTermuxConnection(tunnelUrl: String, token: String) {
+        viewModelScope.launch {
+            _termuxConnectionTestState.value = TermuxConnectionTestState.Testing
+            val result = repository.testTermuxConnection(tunnelUrl, token)
+            _termuxConnectionTestState.value = TermuxConnectionTestState.Result(result)
+        }
+    }
+
+    fun clearTermuxTestState() {
+        _termuxConnectionTestState.value = TermuxConnectionTestState.Idle
     }
 
     fun setEngineRuntimeSettings(

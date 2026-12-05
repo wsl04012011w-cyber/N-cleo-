@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.engine.DEFAULT_STREAMING_UPDATE_INTERVAL_MS
 import com.example.engine.clampStreamingUpdateIntervalMs
+import com.example.engine.normalizeTermuxTunnelUrl
 import com.example.ui.theme.AppThemeMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -28,8 +29,13 @@ data class UserPreferences(
     val pinBigCoresAffinity: Boolean = true,
     val useExtraBufts: Boolean = true,
     val useMlock: Boolean = false,
-    val streamingUpdateIntervalMs: Long = DEFAULT_STREAMING_UPDATE_INTERVAL_MS
-)
+    val streamingUpdateIntervalMs: Long = DEFAULT_STREAMING_UPDATE_INTERVAL_MS,
+    val termuxTunnelUrl: String = "",
+    val termuxAgentToken: String = ""
+) {
+    val isTermuxAgentConfigured: Boolean
+        get() = termuxTunnelUrl.isNotBlank() && termuxAgentToken.isNotBlank()
+}
 
 class UserPreferencesDataStore(private val context: Context) {
 
@@ -47,6 +53,8 @@ class UserPreferencesDataStore(private val context: Context) {
         val USE_EXTRA_BUFTS = booleanPreferencesKey("use_extra_bufts")
         val USE_MLOCK = booleanPreferencesKey("use_mlock")
         val STREAMING_UPDATE_INTERVAL_MS = longPreferencesKey("streaming_update_interval_ms")
+        val TERMUX_TUNNEL_URL = stringPreferencesKey("termux_tunnel_url")
+        val TERMUX_AGENT_TOKEN = stringPreferencesKey("termux_agent_token")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.dataStore.data.map { prefs ->
@@ -67,7 +75,9 @@ class UserPreferencesDataStore(private val context: Context) {
             useMlock = prefs[Keys.USE_MLOCK] ?: false,
             streamingUpdateIntervalMs = clampStreamingUpdateIntervalMs(
                 prefs[Keys.STREAMING_UPDATE_INTERVAL_MS] ?: DEFAULT_STREAMING_UPDATE_INTERVAL_MS
-            )
+            ),
+            termuxTunnelUrl = prefs[Keys.TERMUX_TUNNEL_URL].orEmpty(),
+            termuxAgentToken = prefs[Keys.TERMUX_AGENT_TOKEN].orEmpty()
         )
     }
 
@@ -86,6 +96,13 @@ class UserPreferencesDataStore(private val context: Context) {
     suspend fun setStreamingUpdateIntervalMs(intervalMs: Long) {
         context.dataStore.edit {
             it[Keys.STREAMING_UPDATE_INTERVAL_MS] = clampStreamingUpdateIntervalMs(intervalMs)
+        }
+    }
+
+    suspend fun setTermuxAgentConfig(tunnelUrl: String, token: String) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.TERMUX_TUNNEL_URL] = normalizeTermuxTunnelUrl(tunnelUrl)
+            prefs[Keys.TERMUX_AGENT_TOKEN] = token.trim()
         }
     }
 

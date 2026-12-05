@@ -88,6 +88,7 @@ data class MessageEntity(
     val tokenCountEstimate: Int = 0,
     val durationMs: Long = 0L,
     val isError: Boolean = false,
+    val agentActionsJson: String = "",
     val createdAt: Long = System.currentTimeMillis()
 )
 

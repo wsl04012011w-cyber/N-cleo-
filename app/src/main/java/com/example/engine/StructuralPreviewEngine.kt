@@ -56,6 +56,9 @@ class StructuralPreviewEngine : InferenceEngine {
             }
             appendLine("• Parâmetros: Temp $tempFmt | Top-P $topPFmt | Top-K ${request.parameters.topK} | Repeat $repeatFmt | Max ${request.parameters.maxTokens} tokens")
             appendLine("• Mensagens no contexto: ${request.history.size}")
+            if (isValidTermuxTunnelUrl(request.termuxTunnelUrl) && request.termuxAgentToken.isNotBlank()) {
+                appendLine("• Agente Termux: Ativo (${normalizeTermuxTunnelUrl(request.termuxTunnelUrl)} • 6 ferramentas)")
+            }
             appendLine()
             append("Quando conectarmos a engine real (GGUF local, MediaPipe ou Gemini) à interface InferenceEngine, esta resposta será substituída pela geração completa mantendo todo o histórico, assistentes e controles intactos.")
         }

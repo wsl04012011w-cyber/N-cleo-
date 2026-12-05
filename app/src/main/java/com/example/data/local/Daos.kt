@@ -129,8 +129,14 @@ interface MessageDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(message: MessageEntity)
 
-    @Query("UPDATE messages SET content = :content, tokenCountEstimate = :tokenCount, durationMs = :durationMs WHERE id = :id")
-    suspend fun updateStreamingMessage(id: String, content: String, tokenCount: Int, durationMs: Long)
+    @Query("UPDATE messages SET content = :content, tokenCountEstimate = :tokenCount, durationMs = :durationMs, agentActionsJson = :agentActionsJson WHERE id = :id")
+    suspend fun updateStreamingMessage(
+        id: String,
+        content: String,
+        tokenCount: Int,
+        durationMs: Long,
+        agentActionsJson: String = ""
+    )
 
     @Query("DELETE FROM messages WHERE id = :id")
     suspend fun deleteById(id: String)

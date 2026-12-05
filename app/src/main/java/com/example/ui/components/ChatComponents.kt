@@ -87,6 +87,8 @@ import androidx.compose.ui.unit.sp
 import com.example.data.local.ConversationEntity
 import com.example.data.local.MessageEntity
 import com.example.data.local.MessageRole
+import com.example.engine.AgentActionLog
+import com.example.engine.AgentActionStatus
 import com.example.engine.ChatAttachment
 import com.example.engine.ContextAdaptationNotice
 import com.example.engine.ContextAdaptationPhase
@@ -351,6 +353,7 @@ fun AtomicEmptyState(
     activeAssistantName: String,
     isDefaultAssistant: Boolean,
     isModelLoading: Boolean = false,
+    isTermuxAgentActive: Boolean = false,
     onSelectAssistantChip: () -> Unit,
     onSelectStarterPrompt: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -395,30 +398,63 @@ fun AtomicEmptyState(
             color = MaterialTheme.colorScheme.onBackground
         )
 
-        if (!isDefaultAssistant) {
+        if (!isDefaultAssistant || isTermuxAgentActive) {
             Spacer(modifier = Modifier.height(10.dp))
-            Surface(
-                onClick = onSelectAssistantChip,
-                shape = RoundedCornerShape(50),
-                color = MaterialTheme.colorScheme.surfaceContainer,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = NucleoIcons.Psychology,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(15.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = activeAssistantName,
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                if (!isDefaultAssistant) {
+                    Surface(
+                        onClick = onSelectAssistantChip,
+                        shape = RoundedCornerShape(50),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = NucleoIcons.Psychology,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = activeAssistantName,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+                if (isTermuxAgentActive) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = TagGreenBg,
+                        border = BorderStroke(1.dp, TagGreenFg.copy(alpha = 0.35f)),
+                        modifier = Modifier.testTag("termux_agent_active_badge")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = NucleoIcons.Code,
+                                contentDescription = null,
+                                tint = TagGreenFg,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Agente Termux ativo",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = TagGreenFg
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -477,7 +513,8 @@ fun AtomicMessageItem(
     showTelemetry: Boolean,
     onCopyContent: (String) -> Unit,
     engineStatus: EngineState = EngineState.GENERATING,
-    promptProgress: PromptProcessingProgress? = null
+    promptProgress: PromptProcessingProgress? = null,
+    agentActions: List<AgentActionLog> = emptyList()
 ) {
     val isUser = message.role == MessageRole.USER
 
@@ -563,6 +600,13 @@ fun AtomicMessageItem(
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 8.dp)
         ) {
+            if (agentActions.isNotEmpty()) {
+                AgentActivityChecklistCard(
+                    actions = agentActions,
+                    isCurrentlyStreaming = isCurrentlyStreaming
+                )
+            }
+
             if (split.headerTitle.isNotBlank()) {
                 Row(
                     modifier = Modifier
@@ -635,6 +679,7 @@ fun AtomicMessageItem(
                 }
             }
 
+            val hasRunningTool = isCurrentlyStreaming && agentActions.any { it.status == AgentActionStatus.RUNNING }
             if (isCurrentlyStreaming && split.mainBody.isBlank() && split.headerTitle.isBlank()) {
                 if (engineStatus == EngineState.INITIALIZING) {
                     SilverShimmerLoadingText(
@@ -673,7 +718,7 @@ fun AtomicMessageItem(
                             )
                         }
                     }
-                } else {
+                } else if (!hasRunningTool) {
                     Text(
                         text = "Gerando resposta...",
                         style = MaterialTheme.typography.bodyLarge,
@@ -710,22 +755,24 @@ fun AtomicMessageItem(
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-            } else if (!isCurrentlyStreaming && message.content.isNotBlank()) {
+            } else if (!isCurrentlyStreaming && (message.content.isNotBlank() || agentActions.isNotEmpty())) {
                 Spacer(modifier = Modifier.height(6.dp))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    IconButton(
-                        onClick = { onCopyContent(message.content) },
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Icon(
-                            imageVector = NucleoIcons.ContentCopy,
-                            contentDescription = "Copiar mensagem",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(15.dp)
-                        )
+                    if (message.content.isNotBlank()) {
+                        IconButton(
+                            onClick = { onCopyContent(message.content) },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                imageVector = NucleoIcons.ContentCopy,
+                                contentDescription = "Copiar mensagem",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
                     }
                     if (telemetryText != null) {
                         Text(
@@ -733,6 +780,188 @@ fun AtomicMessageItem(
                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AgentActivityChecklistCard(
+    actions: List<AgentActionLog>,
+    isCurrentlyStreaming: Boolean
+) {
+    val hasRunning = actions.any { it.status == AgentActionStatus.RUNNING }
+    val errorCount = actions.count { it.status == AgentActionStatus.ERROR }
+    val doneCount = actions.count { it.status != AgentActionStatus.RUNNING }
+    var expanded by remember(actions.firstOrNull()?.id) { mutableStateOf(true) }
+
+    LaunchedEffect(hasRunning, isCurrentlyStreaming) {
+        if (hasRunning && isCurrentlyStreaming) {
+            expanded = true
+        }
+    }
+
+    val headerLabel = when {
+        hasRunning && isCurrentlyStreaming -> {
+            val current = actions.lastOrNull { it.status == AgentActionStatus.RUNNING }
+            current?.title ?: "Executando no Termux ($doneCount/${actions.size})..."
+        }
+        errorCount > 0 -> {
+            "${actions.size} ${if (actions.size == 1) "ação" else "ações"} no Termux • $errorCount erro"
+        }
+        else -> {
+            "${actions.size} ${if (actions.size == 1) "ação realizada" else "ações realizadas"} no Termux"
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(
+            1.dp,
+            if (hasRunning && isCurrentlyStreaming) {
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+            } else {
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.8f)
+            }
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 10.dp)
+            .testTag("agent_activity_card")
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (hasRunning && isCurrentlyStreaming) {
+                    CircularProgressIndicator(
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(15.dp)
+                    )
+                } else {
+                    Icon(
+                        imageVector = if (errorCount > 0) NucleoIcons.Bolt else NucleoIcons.CheckCircle,
+                        contentDescription = null,
+                        tint = if (errorCount > 0) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            TagGreenFg
+                        },
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+                Text(
+                    text = headerLabel,
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Icon(
+                    imageVector = if (expanded) NucleoIcons.ExpandLess else NucleoIcons.ExpandMore,
+                    contentDescription = "Alternar lista de ações",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+
+            AnimatedVisibility(visible = expanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+                    actions.forEachIndexed { idx, action ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = if (idx == 0) 2.dp else 0.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .padding(top = 2.dp)
+                                    .size(16.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                when (action.status) {
+                                    AgentActionStatus.RUNNING -> {
+                                        CircularProgressIndicator(
+                                            strokeWidth = 1.8.dp,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(12.dp)
+                                        )
+                                    }
+                                    AgentActionStatus.SUCCESS -> {
+                                        Icon(
+                                            imageVector = Icons.Filled.Check,
+                                            contentDescription = "Concluído",
+                                            tint = TagGreenFg,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                    AgentActionStatus.ERROR -> {
+                                        Icon(
+                                            imageVector = Icons.Filled.Close,
+                                            contentDescription = "Erro",
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = action.title,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                    color = if (action.status == AgentActionStatus.ERROR) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (action.detail.isNotBlank()) {
+                                    Text(
+                                        text = action.detail,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = JetBrainsMonoFontFamily
+                                        ),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            if (action.durationMs > 0L && action.status != AgentActionStatus.RUNNING) {
+                                val durText = if (action.durationMs < 1000L) {
+                                    "${action.durationMs}ms"
+                                } else {
+                                    String.format(Locale.US, "%.1fs", action.durationMs / 1000.0)
+                                }
+                                Text(
+                                    text = durText,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = JetBrainsMonoFontFamily
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                     }
                 }
             }

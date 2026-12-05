@@ -3,6 +3,8 @@ package com.example
 import com.example.data.local.MessageEntity
 import com.example.data.local.MessageRole
 import com.example.data.repository.detectVisionSupportHint
+import com.example.engine.AgentActionLog
+import com.example.engine.AgentActionStatus
 import com.example.engine.CONTEXT_SIZE_STEPS
 import com.example.engine.DEFAULT_STREAMING_UPDATE_INTERVAL_MS
 import com.example.engine.EngineRuntimeConfig
@@ -11,17 +13,24 @@ import com.example.engine.KvCacheType
 import com.example.engine.MAX_STREAMING_UPDATE_INTERVAL_MS
 import com.example.engine.MIN_STREAMING_UPDATE_INTERVAL_MS
 import com.example.engine.STREAMING_INTERVAL_STEPS_MS
+import com.example.engine.TermuxAgentJson
+import com.example.engine.TermuxAgentPromptAndParser
+import com.example.engine.TermuxToolCallResult
 import com.example.engine.clampStreamingUpdateIntervalMs
 import com.example.engine.compressHistoryDeterministically
 import com.example.engine.estimateRamCeilingContext
 import com.example.engine.formatContextTokensLabel
 import com.example.engine.formatStreamingIntervalLabel
+import com.example.engine.isValidTermuxTunnelUrl
+import com.example.engine.normalizeTermuxTunnelUrl
 import com.example.engine.splitTextIntoChunks
 import com.example.ui.components.MarkdownBlock
 import com.example.ui.components.parseMarkdownBlocks
 import com.example.ui.components.splitAssistantContent
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -246,5 +255,199 @@ class ExampleUnitTest {
     assertFalse(compressed.contains("<|channel>"))
     assertFalse(compressed.contains("<channel|>"))
     assertTrue(compressed.contains("coroutineScope cria um escopo filho estruturado."))
+  }
+
+  @Test
+  fun termuxTunnelUrl_normalizesAndValidatesCorrectly() {
+    assertEquals(
+      "https://abc-xyz.trycloudflare.com",
+      normalizeTermuxTunnelUrl("  abc-xyz.trycloudflare.com/mcp/  ")
+    )
+    assertEquals(
+      "https://abc-xyz.trycloudflare.com",
+      normalizeTermuxTunnelUrl("https://abc-xyz.trycloudflare.com/health")
+    )
+    assertEquals(
+      "http://127.0.0.1:8765",
+      normalizeTermuxTunnelUrl("127.0.0.1:8765/call")
+    )
+    assertTrue(isValidTermuxTunnelUrl("https://abc-xyz.trycloudflare.com/mcp"))
+    assertTrue(isValidTermuxTunnelUrl("localhost:8765"))
+    assertFalse(isValidTermuxTunnelUrl(""))
+    assertFalse(isValidTermuxTunnelUrl("url invalida com espacos"))
+    assertFalse(isValidTermuxTunnelUrl("apenasword"))
+  }
+
+  @Test
+  fun termuxAgentJson_roundTripsMapsAndActionLogsWithEscaping() {
+    val payload = mapOf(
+      "name" to "write_file",
+      "args" to mapOf(
+        "filePath" to "~/teste.py",
+        "content" to "print(\"olá\\nmundo\")\n",
+        "append" to false,
+        "count" to 2
+      )
+    )
+    val encoded = TermuxAgentJson.encodeMap(payload)
+    val decoded = TermuxAgentJson.parseObject(encoded)
+    assertNotNull(decoded)
+    assertEquals("write_file", decoded?.get("name"))
+    val args = decoded?.get("args") as? Map<*, *>
+    assertEquals("~/teste.py", args?.get("filePath"))
+    assertEquals("print(\"olá\\nmundo\")\n", args?.get("content"))
+    assertEquals(false, args?.get("append"))
+    assertEquals(2L, args?.get("count"))
+
+    val actions = listOf(
+      AgentActionLog(
+        id = "a1",
+        toolName = "read_file",
+        title = "Abriu app.py",
+        detail = "42 linhas • 1.2 KB",
+        status = AgentActionStatus.SUCCESS,
+        durationMs = 135L,
+        timestampMs = 1700000000L
+      ),
+      AgentActionLog(
+        id = "a2",
+        toolName = "run_shell",
+        title = "Comando falhou",
+        detail = "exit 1",
+        status = AgentActionStatus.ERROR,
+        durationMs = 88L,
+        timestampMs = 1700000100L
+      )
+    )
+    val actionsJson = TermuxAgentJson.encodeAgentActions(actions)
+    val restored = TermuxAgentJson.decodeAgentActions(actionsJson)
+    assertEquals(2, restored.size)
+    assertEquals(actions[0].title, restored[0].title)
+    assertEquals(AgentActionStatus.SUCCESS, restored[0].status)
+    assertEquals(AgentActionStatus.ERROR, restored[1].status)
+    assertEquals(135L, restored[0].durationMs)
+  }
+
+  @Test
+  fun termuxAgentPromptAndParser_extractsToolCallsAndIgnoresInsideThinking() {
+    val sysPrompt = TermuxAgentPromptAndParser.buildAgenticSystemPrompt("Responda sempre em PT-BR.")
+    assertTrue(sysPrompt.contains("Responda sempre em PT-BR."))
+    TermuxAgentPromptAndParser.SUPPORTED_TOOLS.forEach { toolName ->
+      assertTrue("Prompt deve listar $toolName", sysPrompt.contains(toolName))
+    }
+
+    // Não deve disparar enquanto <think> ou <|channel>thought estiver aberto
+    val insideOpenThink = "<think>\nVou chamar <tool_call>{\"name\":\"list_files\",\"arguments\":{}}</tool_call>"
+    assertNull(TermuxAgentPromptAndParser.extractNextToolCall(insideOpenThink))
+
+    val insideGemmaChannel = "<|channel>thought\n<|tool_call>call:device_info{}<tool_call|>"
+    assertNull(TermuxAgentPromptAndParser.extractNextToolCall(insideGemmaChannel))
+
+    // XML <tool_call> padrão após fechar thinking
+    val xmlOutput = """
+      <think>Preciso ver a pasta inicial.</think>
+      <tool_call>
+      {"name": "list_files", "arguments": {"dirPath": "~/projetos"}}
+      </tool_call>
+    """.trimIndent()
+    val xmlCall = TermuxAgentPromptAndParser.extractNextToolCall(xmlOutput)
+    assertNotNull(xmlCall)
+    assertEquals("list_files", xmlCall?.toolName)
+    assertEquals("~/projetos", xmlCall?.arguments?.get("dirPath"))
+
+    // Formato nativo Gemma 4 fora do canal de pensamento
+    val gemmaOutput = "<|channel>thought\nChecando ambiente.\n<channel|><|tool_call>call:run_shell{command:\"ls -la\"}<tool_call|>"
+    val gemmaCall = TermuxAgentPromptAndParser.extractNextToolCall(gemmaOutput)
+    assertNotNull(gemmaCall)
+    assertEquals("run_shell", gemmaCall?.toolName)
+    assertEquals("ls -la", gemmaCall?.arguments?.get("command"))
+
+    // Limpeza visual durante streaming e finalização
+    val partialStream = "Vou verificar agora.\n<tool_call>\n{\"name\":\"read_file\""
+    assertEquals("Vou verificar agora.\n", TermuxAgentPromptAndParser.stripToolCallArtifacts(partialStream, isStreaming = true))
+
+    val fullWithTool = "Analisando arquivos...\n<tool_call>\n{\"name\":\"device_info\",\"arguments\":{}}\n</tool_call>\nPronto."
+    assertEquals(
+      "Analisando arquivos...\n\nPronto.",
+      TermuxAgentPromptAndParser.stripToolCallArtifacts(fullWithTool, isStreaming = false)
+    )
+  }
+
+  @Test
+  fun termuxAgentPromptAndParser_tracksLineCountDeltasAndShellStatuses() {
+    val lineCache = mutableMapOf<String, Int>()
+    val readCall = TermuxAgentPromptAndParser.extractNextToolCall(
+      "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"filePath\":\"~/notes.txt\"}}</tool_call>"
+    )!!
+    val runningRead = TermuxAgentPromptAndParser.createRunningAction(readCall)
+    assertEquals(AgentActionStatus.RUNNING, runningRead.status)
+    assertTrue(runningRead.title.contains("notes.txt"))
+
+    val completedRead = TermuxAgentPromptAndParser.createCompletedAction(
+      running = runningRead,
+      call = readCall,
+      result = TermuxToolCallResult(
+        ok = true,
+        rawJsonResult = "{}",
+        resultMap = mapOf(
+          "ok" to true,
+          "path" to "/data/data/com.termux/files/home/notes.txt",
+          "size" to 25L,
+          "content" to "linha1\nlinha2\nlinha3\n",
+          "truncated" to false
+        ),
+        durationMs = 42L
+      ),
+      readFileLineCounts = lineCache
+    )
+    assertEquals(AgentActionStatus.SUCCESS, completedRead.status)
+    assertEquals("Abriu notes.txt", completedRead.title)
+    assertTrue(completedRead.detail.contains("3 linhas"))
+
+    val writeCall = TermuxAgentPromptAndParser.extractNextToolCall(
+      "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"filePath\":\"~/notes.txt\",\"content\":\"a\\nb\\nc\\nd\\ne\\n\"}}</tool_call>"
+    )!!
+    val runningWrite = TermuxAgentPromptAndParser.createRunningAction(writeCall)
+    val completedWrite = TermuxAgentPromptAndParser.createCompletedAction(
+      running = runningWrite,
+      call = writeCall,
+      result = TermuxToolCallResult(
+        ok = true,
+        rawJsonResult = "{}",
+        resultMap = mapOf(
+          "ok" to true,
+          "path" to "/data/data/com.termux/files/home/notes.txt",
+          "bytesWritten" to 10L
+        ),
+        durationMs = 19L
+      ),
+      readFileLineCounts = lineCache
+    )
+    assertEquals(AgentActionStatus.SUCCESS, completedWrite.status)
+    assertEquals("Modificou notes.txt", completedWrite.title)
+    assertTrue(completedWrite.detail.contains("5 linhas (+2)"))
+
+    val shellCall = TermuxAgentPromptAndParser.extractNextToolCall(
+      "<tool_call>{\"name\":\"run_shell\",\"arguments\":{\"command\":\"cat inexistente\"}}</tool_call>"
+    )!!
+    val runningShell = TermuxAgentPromptAndParser.createRunningAction(shellCall)
+    val failedShell = TermuxAgentPromptAndParser.createCompletedAction(
+      running = runningShell,
+      call = shellCall,
+      result = TermuxToolCallResult(
+        ok = true,
+        rawJsonResult = "{}",
+        resultMap = mapOf(
+          "ok" to false,
+          "exitCode" to 1,
+          "stdout" to "",
+          "stderr" to "cat: inexistente: No such file or directory"
+        ),
+        durationMs = 15L
+      ),
+      readFileLineCounts = lineCache
+    )
+    assertEquals(AgentActionStatus.ERROR, failedShell.status)
+    assertTrue(failedShell.detail.contains("exit 1"))
   }
 }

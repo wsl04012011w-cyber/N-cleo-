@@ -20,6 +20,8 @@ import com.example.engine.GenerationChunk
 import com.example.engine.GenerationParameters
 import com.example.engine.InferenceEngine
 import com.example.engine.InferenceRequest
+import com.example.engine.TermuxAgentClient
+import com.example.engine.TermuxHealthResult
 import com.example.engine.ThinkingCapability
 import com.example.ui.theme.AppThemeMode
 import com.example.util.NucleoLogger
@@ -53,6 +55,7 @@ class NucleoRepository(
     private val conversationDao = database.conversationDao()
     private val messageDao = database.messageDao()
     private val seedMutex = Mutex()
+    private val termuxAgentClient = TermuxAgentClient()
 
     val assistantsFlow: Flow<List<AssistantPresetEntity>> = assistantDao.observeAllAssistants()
     val modelSlotsFlow: Flow<List<ModelSlotEntity>> = modelSlotDao.observeAllModelSlots()
@@ -529,9 +532,16 @@ class NucleoRepository(
         messageId: String,
         content: String,
         tokenCount: Int,
-        durationMs: Long
+        durationMs: Long,
+        agentActionsJson: String = ""
     ) {
-        messageDao.updateStreamingMessage(messageId, content, tokenCount, durationMs)
+        messageDao.updateStreamingMessage(
+            id = messageId,
+            content = content,
+            tokenCount = tokenCount,
+            durationMs = durationMs,
+            agentActionsJson = agentActionsJson
+        )
     }
 
     suspend fun streamInference(
@@ -569,7 +579,9 @@ class NucleoRepository(
                 pinBigCoresAffinity = prefs.pinBigCoresAffinity,
                 useExtraBufts = prefs.useExtraBufts,
                 useMlock = prefs.useMlock
-            )
+            ),
+            termuxTunnelUrl = prefs.termuxTunnelUrl,
+            termuxAgentToken = prefs.termuxAgentToken
         )
         return inferenceEngine.generateStream(request)
     }
@@ -584,6 +596,12 @@ class NucleoRepository(
 
     suspend fun setStreamingUpdateIntervalMs(intervalMs: Long) =
         preferencesDataStore.setStreamingUpdateIntervalMs(intervalMs)
+
+    suspend fun setTermuxAgentConfig(tunnelUrl: String, token: String) =
+        preferencesDataStore.setTermuxAgentConfig(tunnelUrl, token)
+
+    suspend fun testTermuxConnection(tunnelUrl: String, token: String): TermuxHealthResult =
+        termuxAgentClient.checkHealth(tunnelUrl, token)
 
     suspend fun setEngineRuntimeSettings(
         kvCacheTypeK: String,
