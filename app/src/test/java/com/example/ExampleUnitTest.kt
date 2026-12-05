@@ -450,4 +450,71 @@ class ExampleUnitTest {
     assertEquals(AgentActionStatus.ERROR, failedShell.status)
     assertTrue(failedShell.detail.contains("exit 1"))
   }
+
+  @Test
+  fun termuxAgentPromptAndParser_handlesBareJsonLfm3TagsAndStreamingSuppression() {
+    // 1. Caso exato do screenshot (LFM3 1.7B): JSON puro após fechar thinking, sem tag <tool_call>
+    val lfm3ScreenshotOutput = """
+      <think>
+      O usuário quer listar o diretório inicial no Termux.
+      </think>
+      {
+        "name": "list_files",
+        "arguments": {
+          "dirPath": "~"
+        }
+      }
+    """.trimIndent()
+    val bareCall = TermuxAgentPromptAndParser.extractNextToolCall(lfm3ScreenshotOutput)
+    assertNotNull(bareCall)
+    assertEquals("list_files", bareCall?.toolName)
+    assertEquals("~", bareCall?.arguments?.get("dirPath"))
+    assertEquals(
+      "<think>\nO usuário quer listar o diretório inicial no Termux.\n</think>\n",
+      TermuxAgentPromptAndParser.stripToolCallArtifacts(lfm3ScreenshotOutput, isStreaming = false)
+    )
+
+    // 2. Supressão durante streaming quando JSON puro de tool começa a aparecer
+    val streamingPrefix1 = "<think>Ok</think>\n{\n  \"name\": \"list_"
+    assertEquals(
+      "<think>Ok</think>\n",
+      TermuxAgentPromptAndParser.stripToolCallArtifacts(streamingPrefix1, isStreaming = true)
+    )
+
+    // 3. JSON comum (não é ferramenta) NÃO deve ser bloqueado nem removido
+    val normalJson = "Exemplo de payload:\n{\"name\": \"Maria\", \"city\": \"SP\"}"
+    assertNull(TermuxAgentPromptAndParser.extractNextToolCall(normalJson))
+    assertEquals(normalJson, TermuxAgentPromptAndParser.stripToolCallArtifacts(normalJson, isStreaming = true))
+    assertEquals(normalJson, TermuxAgentPromptAndParser.stripToolCallArtifacts(normalJson, isStreaming = false))
+
+    // 4. Bloco ```kotlin fechado normal NÃO deve ser truncado durante streaming
+    val normalKotlinCode = "Código:\n```kotlin\nfun ok() = 1\n```\nPronto."
+    assertEquals(
+      normalKotlinCode,
+      TermuxAgentPromptAndParser.stripToolCallArtifacts(normalKotlinCode, isStreaming = true)
+    )
+
+    // 5. Formato nativo LFM3 (<|tool_call_start|>...<|tool_call_end|>) com JSON e com chamada Pythonic
+    val lfmNativeJson = "<|tool_call_start|>{\"name\":\"device_info\",\"arguments\":{}}<|tool_call_end|>"
+    val lfmJsonCall = TermuxAgentPromptAndParser.extractNextToolCall(lfmNativeJson)
+    assertNotNull(lfmJsonCall)
+    assertEquals("device_info", lfmJsonCall?.toolName)
+    assertEquals("", TermuxAgentPromptAndParser.stripToolCallArtifacts(lfmNativeJson, isStreaming = false))
+
+    val lfmPythonic = "<|tool_call_start|>[read_file(filePath=\"~/notas.txt\", maxChars=4000)]<|tool_call_end|>"
+    val lfmPyCall = TermuxAgentPromptAndParser.extractNextToolCall(lfmPythonic)
+    assertNotNull(lfmPyCall)
+    assertEquals("read_file", lfmPyCall?.toolName)
+    assertEquals("~/notas.txt", lfmPyCall?.arguments?.get("filePath"))
+    assertEquals(4000L, lfmPyCall?.arguments?.get("maxChars"))
+    assertEquals("", TermuxAgentPromptAndParser.stripToolCallArtifacts(lfmPythonic, isStreaming = false))
+
+    // 6. Bloco sem tag de fechamento em fim de geração (EOG)
+    val unclosedAtEog = "<tool_call>\n{\"name\":\"list_files\",\"arguments\":{\"dirPath\":\"/sdcard\"}}"
+    assertNull(TermuxAgentPromptAndParser.extractNextToolCall(unclosedAtEog, allowUnclosedAtEnd = false))
+    val recoveredEog = TermuxAgentPromptAndParser.extractNextToolCall(unclosedAtEog, allowUnclosedAtEnd = true)
+    assertNotNull(recoveredEog)
+    assertEquals("list_files", recoveredEog?.toolName)
+    assertEquals("/sdcard", recoveredEog?.arguments?.get("dirPath"))
+  }
 }

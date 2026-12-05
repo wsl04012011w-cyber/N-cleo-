@@ -1,0 +1,6 @@
+[10:43:13.564] [INFO] [App] === Núcleo Chat iniciado ===
+[10:43:13.565] [INFO] [Device] Model=samsung SM-A366E | Android=17 (SDK 37) | ABIs=[arm64-v8a] | Cores=8 | RAM=1658MB/5353MB livre
+[10:43:13.575] [INFO] [Engine] libnucleo_llama.so carregada! SystemInfo=CPU : NEON = 1 | ARM_FMA = 1 | FP16_VA = 1 | DOTPROD = 1 | KLEIDIAI = 1 | REPACK = 1 | 
+[10:43:13.575] [NATIVE] [llama.cpp] [JNI] CPU /proc/cpuinfo check: asimddp=1, asimdhp/fphp=1
+[10:43:13.575] [NATIVE] [llama.cpp] [JNI] llama_backend_init concluído; gpu_offload=0 | DOTPROD=1 FP16_VA=1 KLEIDIAI=1 REPACK=1 MTMD=1
+[10:43:13.575] [NATIVE] [llama.cpp] [JNI] SystemInfo: CPU : NEON = 1 | ARM_FMA = 1 | FP16_VA = 1 | DOTPROD = 1 | KLEIDIAI = 1 | REPACK = 1 | 

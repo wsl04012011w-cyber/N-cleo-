@@ -1307,10 +1307,37 @@ class LlamaCppInferenceEngine(
             }
 
             val finalRaw = stepRaw.toString()
-            val finalVisible = TermuxAgentPromptAndParser.stripToolCallArtifacts(
+            val parsedCall = if (step <= maxToolRounds) {
+                TermuxAgentPromptAndParser.extractNextToolCall(
+                    rawAssistantOutput = finalRaw,
+                    allowUnclosedAtEnd = true
+                )
+            } else {
+                null
+            }
+
+            var finalVisible = TermuxAgentPromptAndParser.stripToolCallArtifacts(
                 text = finalRaw,
                 isStreaming = false
             )
+            if (parsedCall != null && parsedCall.rawBlock.isNotEmpty() && finalVisible.contains(parsedCall.rawBlock)) {
+                finalVisible = finalVisible.replace(parsedCall.rawBlock, "")
+            }
+
+            NucleoLogger.i(
+                "TermuxAgent",
+                "Passo $step finalizado: rc=$result, tokens=$stepGenTokens, rawChars=${finalRaw.length}, visibleChars=${finalVisible.length}, tool=${parsedCall?.toolName ?: "nenhuma"}"
+            )
+            if (parsedCall == null) {
+                val nonThinkPreview = TermuxAgentPromptAndParser.stripThinkingForToolScan(finalRaw).trim()
+                if (nonThinkPreview.contains("{") || nonThinkPreview.contains("tool", ignoreCase = true)) {
+                    NucleoLogger.w(
+                        "TermuxAgent",
+                        "Nenhuma tool detectada no passo $step; prévia fora do thinking: ${nonThinkPreview.take(180).replace('\n', ' ')}"
+                    )
+                }
+            }
+
             if (finalVisible.length > stepEmittedVisibleChars) {
                 val rawDelta = finalVisible.substring(stepEmittedVisibleChars)
                 val delta = if (stepEmittedVisibleChars == 0 && cumulativeVisibleChars > 0 && rawDelta.isNotBlank()) {
@@ -1328,12 +1355,6 @@ class LlamaCppInferenceEngine(
                         agentActions = actionLogs.toList().takeIf { it.isNotEmpty() }
                     )
                 )
-            }
-
-            val parsedCall = if (step <= maxToolRounds) {
-                TermuxAgentPromptAndParser.extractNextToolCall(finalRaw)
-            } else {
-                null
             }
 
             if (parsedCall != null) {
