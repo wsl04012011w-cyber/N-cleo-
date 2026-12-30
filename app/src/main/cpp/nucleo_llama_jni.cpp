@@ -24,6 +24,8 @@
 #include <vector>
 
 #include "llama.h"
+#include "cpu_cores.h"
+#include "moe_prefetch.h"
 #ifdef NUCLEO_HAS_LLAMA_COMMON
 #include "chat.h"
 #endif
@@ -99,7 +101,8 @@ int32_t g_loaded_ctx_size = 0;
 std::string g_loaded_kv_type_k = "F16";
 std::string g_loaded_kv_type_v = "F16";
 std::string g_loaded_fa_mode = "ENABLED";
-bool g_loaded_extra_bufts = true;
+bool g_loaded_extra_bufts = true; // valor pedido; g_active_extra_bufts é o que coube na RAM
+bool g_active_extra_bufts = true;
 bool g_loaded_mlock = false;
 int32_t g_loaded_threads = 0;
 bool g_loaded_affinity = true;
@@ -282,8 +285,11 @@ std::vector<int> detect_big_core_ids() {
     std::vector<int> big_ids;
     if (global_max > 0 && !freqs.empty()) {
         const long long threshold = (global_max * 85) / 100;
+        std::ifstream cpuinfo("/proc/cpuinfo");
+        const std::vector<int> little_ids = little_core_ids(cpuinfo);
         for (const auto & item : freqs) {
-            if (item.second >= threshold) {
+            const bool is_little = std::find(little_ids.begin(), little_ids.end(), item.first) != little_ids.end();
+            if (item.second >= threshold && !is_little) {
                 big_ids.push_back(item.first);
             }
         }
@@ -1352,7 +1358,6 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
         g_loaded_mlock == use_mlock
     );
     const auto load_t0 = std::chrono::steady_clock::now();
-    bool active_extra_bufts = g_loaded_extra_bufts;
 
     if (can_reuse_loaded_weights) {
         LOGI("nativeLoadModel: reconfigurando contexto em memória (%s, n_ctx %d->%d, kv %s/%s->%s/%s, fa %s->%s, threads=%d)",
@@ -1379,9 +1384,12 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
         const uint64_t mem_avail_bytes = get_mem_available_bytes();
         const double model_mb = static_cast<double>(file_size_bytes) / (1024.0 * 1024.0);
         const double mem_avail_mb = static_cast<double>(mem_avail_bytes) / (1024.0 * 1024.0);
-        // Com -O3 + dotprod/fp16 + KleidiAI, repack KleidiAI é rápido quando habilitado; recua em baixa RAM se necessário.
+        // O repack troca pesos descartáveis (mmap) por uma cópia anônima que não comprime em zRAM: só vale se ela couber
+        // com folga para o sistema e o contexto.
+        // shortcut: ~32 KB por token de contexto é uma média entre modelos; ler o KV real do GGUF se errar em algum.
+        const uint64_t repack_reserve_bytes = 512ULL * 1024ULL * 1024ULL + static_cast<uint64_t>(target_ctx) * 32ULL * 1024ULL;
         bool use_extra_bufts = allow_extra_bufts &&
-            ((mem_avail_bytes == 0) || (mem_avail_bytes >= file_size_bytes + 256ULL * 1024ULL * 1024ULL));
+            ((mem_avail_bytes == 0) || (mem_avail_bytes >= file_size_bytes + repack_reserve_bytes));
 
         LOGI("nativeLoadModel: iniciando carga de %s (%.1f MB), mem_avail=%.1f MB, extra_bufts=%d (req=%d), mlock=%d, n_ctx=%d, kv=%s/%s, fa=%s, threads=%d",
              model_path.c_str(),
@@ -1417,12 +1425,12 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
             }
             return JNI_FALSE;
         }
-        active_extra_bufts = use_extra_bufts;
+        g_active_extra_bufts = use_extra_bufts;
 
         const auto load_t1 = std::chrono::steady_clock::now();
         const auto load_ms = std::chrono::duration_cast<std::chrono::milliseconds>(load_t1 - load_t0).count();
         LOGI("llama_model_load_from_file concluído em %lld ms (extra_bufts=%d, mlock=%d)",
-             static_cast<long long>(load_ms), active_extra_bufts ? 1 : 0, use_mlock ? 1 : 0);
+             static_cast<long long>(load_ms), g_active_extra_bufts ? 1 : 0, use_mlock ? 1 : 0);
 
         if (g_cancel_requested.load()) {
             LOGI("Carga abortada por cancelamento do usuário");
@@ -1464,6 +1472,12 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
     cparams.n_threads = resolved_threads;
     cparams.n_threads_batch = resolved_threads;
     configure_context_params(cparams, kv_k_label, kv_v_label, fa_label);
+    // Páginas do modelo já em cache contam como RAM disponível, então isto só liga quando ele não cabe inteiro.
+    const uint64_t ctx_mem_avail = get_mem_available_bytes();
+    const bool moe_prefetch = !g_active_extra_bufts && ctx_mem_avail > 0 && llama_model_size(g_model) > ctx_mem_avail;
+    if (moe_prefetch) {
+        cparams.cb_eval = moe_prefetch_eval_cb;
+    }
 
     BigCoreAffinityGuard affinity_guard(pin_affinity, resolved_threads);
     g_ctx = llama_init_from_model(g_model, cparams);
@@ -1498,13 +1512,13 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
     g_loaded_kv_type_k = kv_k_label;
     g_loaded_kv_type_v = kv_v_label;
     g_loaded_fa_mode = fa_label;
-    g_loaded_extra_bufts = active_extra_bufts;
+    g_loaded_extra_bufts = allow_extra_bufts;
     g_loaded_mlock = use_mlock;
     g_loaded_threads = resolved_threads;
     g_loaded_affinity = pin_affinity;
     g_cached_tokens.clear();
 
-    LOGI("Contexto criado em %lld ms (n_ctx=%d, n_batch=%u, n_ubatch=%u, kv_k=%s, kv_v=%s, fa=%s, threads=%d/%d, affinity=%d[%d], big_cores=%d, hw_cores=%u)",
+    LOGI("Contexto criado em %lld ms (n_ctx=%d, n_batch=%u, n_ubatch=%u, kv_k=%s, kv_v=%s, fa=%s, threads=%d/%d, affinity=%d[%d], big_cores=%d, hw_cores=%u, extra_bufts=%d, moe_prefetch=%d)",
          static_cast<long long>(ctx_ms),
          effective_ctx,
          cparams.n_batch,
@@ -1517,7 +1531,9 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeLoadModel(
          affinity_guard.is_active() ? 1 : 0,
          affinity_guard.pinned_count(),
          detect_big_core_count(),
-         std::thread::hardware_concurrency());
+         std::thread::hardware_concurrency(),
+         g_active_extra_bufts ? 1 : 0,
+         moe_prefetch ? 1 : 0);
     return JNI_TRUE;
 }
 
@@ -2296,7 +2312,7 @@ Java_com_example_engine_LlamaCppNativeBridge_nativeGenerateStream(
          g_loaded_kv_type_k.c_str(),
          g_loaded_kv_type_v.c_str(),
          g_loaded_fa_mode.c_str(),
-         g_loaded_extra_bufts ? 1 : 0);
+         g_active_extra_bufts ? 1 : 0);
 
     (void) prefill_tps_measured;
     return generated_count;

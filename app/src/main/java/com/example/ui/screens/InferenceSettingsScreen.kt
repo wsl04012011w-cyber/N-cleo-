@@ -757,7 +757,7 @@ private fun EngineExecutionCompactCard(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "Usa kernels otimizados ARM dotprod/FP16",
+                        text = "Mais rápido; só liga se couber na RAM",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
